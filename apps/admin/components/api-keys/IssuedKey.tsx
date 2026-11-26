@@ -5,6 +5,7 @@ import { isLogoutSubmit } from "@/lib/leave-guard";
 import { ExpiryLabel } from "../LocalTime";
 import { IssuedCard } from "../ui/IssuedCard";
 import { useBusyAction } from "../ui/BusyScope";
+import { ApiConnectionGuide } from "./ApiConnectionGuide";
 import type { IssuedResult } from "./IssueKeyForm";
 
 const TITLE_ID = "issued-title";
@@ -26,7 +27,7 @@ const focusTitle = () => document.getElementById(TITLE_ID)?.focus();
  *   <dialog> の close は泡立たないが capture では受けられ、ブラウザがフォーカスを戻した後に届く。
  *   ほかの確認(一覧の失効など)を取りやめたときは、押したボタンにフォーカスを残す(リンク・ログアウトだけを見る)
  */
-export function IssuedKey({ issued, onClose }: { issued: IssuedResult; onClose: () => void }) {
+export function IssuedKey({ issued, onClose, controlUrl }: { issued: IssuedResult; onClose: () => void; controlUrl: string }) {
   const { busy } = useBusyAction();
   const root = useRef<HTMLDivElement>(null);
 
@@ -60,6 +61,7 @@ export function IssuedKey({ issued, onClose }: { issued: IssuedResult; onClose: 
         copyLabel="キーをコピー"
         closeLabel="保管したので閉じる"
         onClose={onClose}
+        afterCode={<ApiConnectionGuide controlUrl={controlUrl} />}
       >
         <p className="muted">
           名前: {issued.name} / 範囲: {scopeLabel(issued)} / 権限: {capLabel(issued.roleCap)} / 期限: <ExpiryLabel expiresAt={issued.expiresAt} />

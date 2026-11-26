@@ -1,5 +1,5 @@
 import { ApiKeysPanel } from "@/components/ApiKeysPanel";
-import { controlFetch, requireUser } from "@/lib/control";
+import { controlFetch, controlUrl, requireUser } from "@/lib/control";
 import { allInOrder, loadWorkspaces } from "@/lib/loaders";
 import type { ApiKey } from "@/lib/types";
 import { PageHeader } from "@/components/ui/PageHeader";
@@ -18,7 +18,7 @@ export default async function ApiKeysPage({ searchParams }: { searchParams: Prom
       <Content>
         <div>
           <PageHeader title="API キー" />
-          <ApiKeysPanel keys={keys.data} workspaces={workspaces} amInstanceAdmin={me.instanceAdmin === true} />
+          <ApiKeysPanel controlUrl={controlUrl()} keys={keys.data} workspaces={workspaces} amInstanceAdmin={me.instanceAdmin === true} />
         </div>
       </Content>
     </>

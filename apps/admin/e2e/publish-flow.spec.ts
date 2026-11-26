@@ -1,4 +1,4 @@
-import { test, expect, type ConsoleMessage, type Page, type Request, type Response } from "@playwright/test";
+import { test, expect, type ConsoleMessage, type Locator, type Page, type Request, type Response } from "@playwright/test";
 import {
   ADMIN_URL,
   CONTROL_URL,
@@ -392,6 +392,18 @@ test.describe.serial("setup → site → experiment → start → edge bootstrap
     await waitForHydration(page);
     const issueBtn = page.getByRole("button", { name: "発行する" });
     // 名前・範囲・権限・有効期限を入れて発行を押す(パスワードのセッションでの 403 と、印を書き換えた後の成功で共用する。
+    const checkConnectionGuide = async (scope: Page | Locator) => {
+      await expect(scope.getByRole("heading", { name: "接続のしかた" })).toBeVisible();
+      await expect(scope.getByText(CONTROL_URL, { exact: true })).toBeVisible();
+      await expect(scope.getByRole("button", { name: "接続先の URL をコピー" })).toBeVisible();
+      await expect(scope.getByRole("link", { name: "エージェント向けガイド" })).toHaveAttribute("href", /\/docs\/agent-guide\.md$/);
+      await expect(scope.getByRole("link", { name: "/llms.txt" })).toHaveAttribute("href", `${CONTROL_URL}/llms.txt`);
+      await expect(scope.getByRole("link", { name: "/openapi.json" })).toHaveAttribute("href", `${CONTROL_URL}/openapi.json`);
+      await expect(scope.getByText(/^環境変数 AB_CONTROL_URL の接続先で/)).toHaveText(
+        "環境変数 AB_CONTROL_URL の接続先で /llms.txt を読み、管理 API の認証には AB_API_KEY を使ってください。",
+      );
+    };
+    await checkConnectionGuide(page);
     // 再読み込みでフォームは空に戻る = IssueKeyForm は名前が空、権限・期限が未選択で始まるので、途中の案内は 2 回とも同じに出る)
     const fillAndIssue = async () => {
       await expect(issueBtn).toBeDisabled();
@@ -421,6 +433,7 @@ test.describe.serial("setup → site → experiment → start → edge bootstrap
     // 結果が発行カードの場所に出て、見出しにフォーカスが移る
     await expect(page.getByRole("heading", { name: "API キーを発行しました" })).toBeFocused();
     await expect(page.getByTestId("issued-key")).toContainText(/wtt_/);
+    await checkConnectionGuide(page.getByTestId("issued-key"));
     await expect(page.getByRole("button", { name: "発行する" })).toHaveCount(0); // 閉じるまで次の発行はできない
     const activeRow = page.getByTestId("api-keys").locator("tr", { hasText: "e2e-revoke-me" });
     await expect(activeRow.locator("td").nth(3)).toHaveText("閲覧者");

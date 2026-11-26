@@ -10,13 +10,14 @@ import type { ApiKey, Workspace } from "@/lib/types";
 import { ExpiryLabel, LocalTime, useNow } from "./LocalTime";
 import { IssueKeyForm, type IssuedResult } from "./api-keys/IssueKeyForm";
 import { IssuedKey } from "./api-keys/IssuedKey";
+import { ApiConnectionGuide } from "./api-keys/ApiConnectionGuide";
 import { BusyScope, useBusyAction } from "./ui/BusyScope";
 import { CardNotice, useBusyNotice } from "./ui/BusyNotice";
 
 /** 時刻の列(マウントの後にブラウザのタイムゾーンで描く。B44) */
 const when = (at: number | null) => (at ? <LocalTime at={at} /> : "-");
 
-export function ApiKeysPanel({ keys, workspaces, amInstanceAdmin }: { keys: ApiKey[]; workspaces: Workspace[]; amInstanceAdmin: boolean }) {
+export function ApiKeysPanel({ keys, workspaces, amInstanceAdmin, controlUrl }: { keys: ApiKey[]; workspaces: Workspace[]; amInstanceAdmin: boolean; controlUrl: string }) {
   const active = keys.filter((k) => k.revokedAt === null);
   const revoked = keys.filter((k) => k.revokedAt !== null);
   // 期限切れでも失効していないキーは上の表に残る(control は期限から 30 日で一覧から外す)ので、その旨を表の下に添える
@@ -36,7 +37,7 @@ export function ApiKeysPanel({ keys, workspaces, amInstanceAdmin }: { keys: ApiK
           (一覧の新しい行)まで続く。結果を出している間は、控えずに離れる前の確認(PageLeaveGuard。リンク・ログアウト・再読み込み・戻る・進む)を掛ける */}
       <BusyScope id="issue-key" prompt={issued ? "issuedKey" : undefined}>
         {issued ? (
-          <IssuedKey issued={issued} onClose={() => setIssued(null)} />
+          <IssuedKey controlUrl={controlUrl} issued={issued} onClose={() => setIssued(null)} />
         ) : (
           <IssueKeyForm
             workspaces={workspaces}
@@ -48,6 +49,11 @@ export function ApiKeysPanel({ keys, workspaces, amInstanceAdmin }: { keys: ApiK
           />
         )}
       </BusyScope>
+      {!issued && (
+        <div className="card">
+          <ApiConnectionGuide controlUrl={controlUrl} />
+        </div>
+      )}
       <div className="row" style={{ alignItems: "baseline" }}>
         <h2>発行済みのキー</h2>
         <span className="muted">{active.length} 件</span>

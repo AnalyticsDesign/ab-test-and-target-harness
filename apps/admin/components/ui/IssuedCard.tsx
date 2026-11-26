@@ -15,6 +15,7 @@ export function IssuedCard({
   notice,
   code,
   copyLabel,
+  afterCode,
   closeLabel,
   onClose,
 }: {
@@ -28,6 +29,7 @@ export function IssuedCard({
   notice: string;
   code: string;
   copyLabel: `${string}コピー`;
+  afterCode?: ReactNode;
   closeLabel: string;
   onClose: () => void;
 }) {
@@ -43,6 +45,7 @@ export function IssuedCard({
       {children}
       <p style={{ color: "var(--warn)", fontWeight: 500 }}>{notice}</p>
       <CodeBlock code={code} label={copyLabel} />
+      {afterCode}
       <div style={{ marginTop: 12 }}>
         <button type="button" className="btn btn-primary" onClick={onClose}>
           {closeLabel}
