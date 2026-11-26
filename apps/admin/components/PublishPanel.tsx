@@ -257,7 +257,13 @@ function PublishAside({
       ) : null}
       {hasCode ? (
         <p className="banner-warn" style={{ display: "block" }}>
-          コードを含む可能性のある変更があります。配信前に下書きプレビューで表示を確認してください
+          コードを含む可能性のある変更があります。公開前に確かめる場合は、エージェントで下書きを対象ページに適用してください
+          (<AppLink
+            href="https://github.com/AnalyticsDesign/ab-test-and-target-harness/blob/main/docs/operations.md#未公開の下書きを本物のページで見る"
+            prefetch={false}
+            target="_blank"
+            rel="noreferrer"
+          >運用ガイドの手順</AppLink>)。公開直後に対象ページの表示を確認し、崩れていたらすぐに一時停止してください。
         </p>
       ) : null}
       {nothing ? <p className="muted">前回の公開以降の変更はありません(同じ内容で再試行はできます)</p> : null}
