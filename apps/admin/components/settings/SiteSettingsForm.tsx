@@ -395,7 +395,7 @@ export function SiteSettingsForm({
             <>
               <Field
                 label="参照する Cookie 名"
-                hint="値は SHA-256(site_salt + 値) にハッシュしてから送られます。メールアドレス等の低エントロピー値は逆引きされ得るため使わないでください"
+                hint="値は SHA-256(site_salt + 値) にハッシュしてから送られます。メールアドレス等の低エントロピー値は逆引きされ得るため使わないでください。値を知る人がその訪問者として送信できるため、連番の会員番号など推測しやすい値も使わないでください。"
                 error={fields.idSource}
               >
                 <input name="byoidCookie" defaultValue={site.idSource.startsWith("cookie:") ? site.idSource.slice(7) : ""} disabled={ro} required />
