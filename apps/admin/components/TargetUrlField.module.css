@@ -19,7 +19,7 @@
 .actions { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding-left: 22px; }
 .iconX { flex: none; border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 15px; width: 28px; height: 28px; border-radius: var(--radius); }
 .iconX:hover { background: var(--sunken); color: var(--danger); }
-.link { border: 0; background: none; padding: 0; font: inherit; font-size: 12.5px; color: var(--accent-text); cursor: pointer; }
+.link { border: 0; background: none; padding: 0; font: inherit; font-size: 12.5px; color: var(--accent); cursor: pointer; }
 .link:hover { text-decoration: underline; }
 .summary { font-size: 12.5px; background: var(--sunken); border-radius: var(--radius); padding: 6px 10px; overflow-wrap: anywhere; }
 .summary b { font-weight: 600; }

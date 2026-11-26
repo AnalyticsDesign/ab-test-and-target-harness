@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { globSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 // B31 ⑨: 状態の印(StatusPill)とバッジの文字色は、12px の文字なので背景との比が 4.5:1 以上(WCAG AA)。
@@ -22,13 +22,14 @@ function contrast(a: string, b: string): number {
   return (hi! + 0.05) / (lo! + 0.05);
 }
 
-// 文字色と背景の組(StatusPill.tsx の tone と、globals.css の .badge / .badge-ok / .badge-warn)
+// 状態の印、バッジ、対象 URL の行に出すリンクの文字色と背景の組
 const PAIRS: Array<[string, string]> = [
   ["ok", "ok-soft"],
   ["warn", "warn-soft"],
   ["gray", "gray-soft"],
   ["danger", "danger-soft"],
   ["accent", "accent-soft"],
+  ["accent", "surface"],
   ["muted", "gray-soft"],
 ];
 
@@ -45,11 +46,25 @@ it("ダークの値の 2 つの写し([data-theme=dark] と @media の :root)が
 describe.each([
   ["ライト", ":root"],
   ["ダーク", '[data-theme="dark"]'],
-])("状態の印の文字色のコントラスト(%s)", (_name, selector) => {
+])("小さい文字のコントラスト(%s)", (_name, selector) => {
   const t = block(selector);
   it.each(PAIRS)("--%s / --%s が 4.5:1 以上", (fg, bg) => {
     expect(t[fg], `--${fg}`).toBeDefined();
     expect(t[bg], `--${bg}`).toBeDefined();
     expect(contrast(t[fg]!, t[bg]!)).toBeGreaterThanOrEqual(4.5);
   });
+});
+
+// CSS で --accent-text を文字色に使うときは、同じ規則でアクセントの背景を指定する。
+it("--accent-text の文字にはアクセントの背景がある", () => {
+  const root = new URL("../", import.meta.url);
+  const files = globSync("{app,components,lib}/**/*.css", { cwd: root });
+  const offenders = files.flatMap((file) => {
+    const source = readFileSync(new URL(file, root), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    return [...source.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter(([, , body]) => /(?:^|;)\s*color\s*:\s*var\(--accent-text\)/.test(body!)
+        && !/(?:^|;)\s*background(?:-color)?\s*:\s*var\(--accent\)\s*(?:;|$)/.test(body!))
+      .map(([, selector]) => `${file}: ${selector!.trim()}`);
+  });
+  expect(offenders).toEqual([]);
 });
