@@ -38,7 +38,7 @@ function Editor({ status = "draft" }: { status?: Experiment["status"] }) {
 }
 function VariantParent({ disabled = false }: { disabled?: boolean }) {
   const [value, setValue] = useState(variant);
-  return createElement(VariantEditor, { experimentId: "e", variant: value, saved: variant, onChange: setValue, onRemove: () => {}, disabled, variantsLocked: false, memoDisabled: false, pageUrl: null, removable: false, imageMode: "off", single: false, names: DEFAULT_ANALYTICS, experimentName: "", experimentExtra: {}, analyticsOpen: false, onAnalyticsOpen: () => {} });
+  return createElement(VariantEditor, { experimentId: "e", variant: value, saved: variant, onChange: setValue, onRemove: () => {}, disabled, variantsLocked: false, memoDisabled: false, pageUrl: null, site, canPick: false, removable: false, imageMode: "off", single: false, names: DEFAULT_ANALYTICS, experimentName: "", experimentExtra: {}, analyticsOpen: false, onAnalyticsOpen: () => {} });
 }
 it("選択中の種類だけが Tab の入口になり、四つの矢印キーで選択とフォーカスが循環する", () => {
   render(createElement(VariantParent));

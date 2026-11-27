@@ -35,9 +35,9 @@ export class Deployer extends WorkerEntrypoint<Env> implements StaticDeployer {
     // RPC の型は rejected の `sites: []`(空の tuple)を `never[]` に広げるので、形を作り直して返す(中身は同じ)
     return r.state === "accepted" ? r : { state: "rejected", sites: [], error: r.error };
   }
-  /** 7o K9: デプロイ専用の Worker の全サイトの状態(読み取りだけ) */
-  instanceStatus(): Promise<StaticInstanceStatus> {
-    return queueOf(this.env).instanceStatus();
+  /** 7o K9: デプロイ専用の Worker の全サイトの状態(読み取りだけ)。adminOrigin があれば editorTrust の件数も(opts はそのまま DO へ渡す) */
+  instanceStatus(opts?: { adminOrigin?: string }): Promise<StaticInstanceStatus> {
+    return queueOf(this.env).instanceStatus(opts);
   }
 }
 

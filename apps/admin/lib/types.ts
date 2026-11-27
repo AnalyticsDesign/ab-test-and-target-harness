@@ -265,7 +265,14 @@ export type StaticHealthView = {
   unpublishedWithFiles: number;
   removingInD1: number;
   needsAttention: boolean;
+  /** 管理画面とつなぐための値の配られ方の件数。数えられないとき(や形の合わない応答)は null で、理由は editorTrustUnavailable */
+  editorTrust: EditorTrust | null;
+  editorTrustUnavailable: EditorTrustUnavailable | null;
+  /** 全サイトの作り直しの配置がまだ残っている(古い deployer では false。editorTrust があるときだけ意味がある) */
+  forcePending: boolean;
 };
+export type EditorTrust = { match: number; stale: number; missing: number; pending: number; removing: number; computedAt: string };
+export type EditorTrustUnavailable = "admin_url_unusable" | "deployer_old" | "failed";
 /** `POST /static/rebuild` の 1 回分の応答(7o K11)。next が null でなければ after に渡して続ける */
 export type RebuildResult = {
   requested: number;

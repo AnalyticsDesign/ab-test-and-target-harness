@@ -48,4 +48,31 @@ describe("leavePromptKind", () => {
     expect(getSnapshot().prompt).toBeNull();
     expect(kind()).toBeNull();
   });
+
+  // ビジュアルエディタ(要素を選ぶ): ページの窓を開いている間の確認は、未保存が無いときだけ出す
+  it("unsaved wins over editorWindow; editorWindow shows only without unsaved changes", () => {
+    setGuard("experiment-editor", { dirty: true, busy: false });
+    setGuard("editor-window", { dirty: false, busy: false, prompt: "editorWindow" });
+    expect(kind()).toBe("unsaved");
+    // 窓を閉じると未保存だけに戻る
+    setGuard("editor-window", null);
+    expect(kind()).toBe("unsaved");
+    // 未保存が無ければ editorWindow の文言
+    setGuard("editor-window", { dirty: false, busy: false, prompt: "editorWindow" });
+    setGuard("experiment-editor", { dirty: false, busy: false });
+    expect(kind()).toBe("editorWindow");
+    setGuard("editor-window", null);
+    expect(kind()).toBeNull();
+  });
+
+  it("issuedKey and uploading win over editorWindow regardless of registration order", () => {
+    setGuard("editor-window", { dirty: false, busy: false, prompt: "editorWindow" });
+    setGuard("uploads", { dirty: false, busy: false, prompt: "uploading" });
+    expect(kind()).toBe("uploading");
+    setGuard("uploads", null);
+    setGuard("key", { dirty: false, busy: false, prompt: "issuedKey" });
+    expect(kind()).toBe("issuedKey");
+    setGuard("save", { dirty: false, busy: true });
+    expect(kind()).toBe("saving");
+  });
 });

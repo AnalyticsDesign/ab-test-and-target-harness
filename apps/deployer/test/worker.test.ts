@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:workers";
 import { createExecutionContext, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
-import { staticInputDigest, type CompiledConfig } from "@wtt/core";
+import { editorTrustOf, staticInputDigest, type CompiledConfig, type StaticInstanceStatus } from "@wtt/core";
 import workerImpl, { Deployer } from "../src/index";
 import { cfApiConfigOf } from "../src/queue-do";
 
@@ -119,6 +119,39 @@ describe("wtt-deployer", () => {
     // まとめた受け付けの rejected も同じ形で返す(入口で RPC の型を作り直している)
     expect(await deployer.redeploySites({ protocol: 1, sites: [], flush: "soon" } as never)).toEqual({ state: "rejected", sites: [], error: "invalid_request" });
     expect((await deployer.instanceStatus()).sites.find((s) => s.siteId === "site_via_entry")?.deployed).toEqual({ epoch: 10, seq: 1 });
+    await waitOnExecutionContext(ctx);
+  });
+
+  it("Deployer の入口の instanceStatus({ adminOrigin }) は origin ごとの editorTrust の件数を返す。引数なしでは欄が無い。集計の失敗は { state: failed }", async () => {
+    stubApi();
+    const ctx = createExecutionContext();
+    const deployer = new Deployer(ctx, env);
+    const originA = "https://admin-a.example";
+    const originB = "https://admin-b.example";
+    const siteId = "site_trust";
+    const site = { ...req, siteId, config: { ...CONFIG, siteId }, settings: { settingsVersion: 1, siteId }, editorTrust: await editorTrustOf(siteId, originA) };
+    expect((await deployer.redeploySite(site)).state).toBe("deployed");
+    // 前のテストの記録が残っているので、合計と、origin A の値で焼いたこのサイトの分(ほかのサイトは値を持たない)を見る
+    const live = (st: StaticInstanceStatus) => st.sites.filter((s) => !s.removed).length;
+    const a = await deployer.instanceStatus({ adminOrigin: originA });
+    expect(a.editorTrust).toMatchObject({ state: "ok", adminOrigin: originA, match: 1, stale: 0, pending: 0, computedAt: expect.any(String) });
+    const b = await deployer.instanceStatus({ adminOrigin: originB });
+    expect(b.editorTrust).toMatchObject({ state: "ok", adminOrigin: originB, match: 0, stale: 1, pending: 0 });
+    for (const st of [a, b]) {
+      const t = st.editorTrust as { match: number; stale: number; missing: number; pending: number };
+      expect(t.match + t.stale + t.missing + t.pending).toBe(live(st));
+    }
+    // 引数なしの旧い呼び方(Cron・作り直しの経路)
+    const plain = await deployer.instanceStatus();
+    expect(plain).not.toHaveProperty("editorTrust");
+    expect(plain.forcePending).toBe(false);
+    // 集計だけの失敗: まだ表に無い origin で SHA-256 を失敗させる
+    vi.spyOn(crypto.subtle, "digest").mockRejectedValue(new Error("digest down"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const failed = await deployer.instanceStatus({ adminOrigin: "https://admin-c.example" });
+    expect(failed.editorTrust).toEqual({ state: "failed" });
+    expect(failed.sites).toEqual(plain.sites);
+    expect(failed).toMatchObject({ failures: plain.failures, lastError: plain.lastError, lastDeployedAt: plain.lastDeployedAt });
     await waitOnExecutionContext(ctx);
   });
 });

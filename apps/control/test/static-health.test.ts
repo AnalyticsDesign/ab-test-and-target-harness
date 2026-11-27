@@ -1,13 +1,16 @@
 import { env } from "cloudflare:workers";
 import { sql } from "kysely";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SITE_REMOVED_SEQ, staticInputDigest, type StaticBatchDeployRequest, type StaticDeployer, type StaticInstanceStatus } from "@wtt/core";
+import { compareGeneration, editorTrustOf, SITE_REMOVED_SEQ, staticInputDigest, type StaticBatchDeployRequest, type StaticDeployer, type StaticInstanceStatus } from "@wtt/core";
 import { resultsDeliveryJob } from "../src/cron/results-jobs";
 import { runCron } from "../src/cron/runner";
+import { staticReconcileJob } from "../src/cron/static-reconcile";
+import { editorTrustCompute } from "../src/editor-trust";
 import { getDb } from "../src/db";
 import type { Env } from "../src/env";
-import { genOf, recordDeployRequests } from "../src/static-delivery";
+import { genOf, reconcileStatic, recordDeployRequests, requestStaticDeploy } from "../src/static-delivery";
 import { rebuildStaticFiles, STATIC_REBUILD_PAGE, STATIC_REBUILD_PAGE_BYTES } from "../src/static-health";
+import { realDeployer } from "./real-deployer";
 import {
   beforeD1Query,
   call,
@@ -142,6 +145,10 @@ describe("GET /static/status (7o K12)", () => {
       unpublishedWithFiles: 2,
       removingInD1: 0,
       needsAttention: true,
+      // 偽の deployer は editorTrust の欄を返さない(古い deployer の形)
+      editorTrust: null,
+      editorTrustUnavailable: "deployer_old",
+      forcePending: false,
     });
 
     // すべて揃っていれば帯を出さない
@@ -645,5 +652,292 @@ describe("POST /static/rebuild (7o K11)", () => {
     const fake = fakeDeployer();
     expect((await call("POST", "/static/rebuild", { token: o.token, body: { after: "bad id!" }, envOverride: { DEPLOYER: fake } })).status).toBe(422);
     expect((await call("POST", "/static/rebuild", { token: o.token, body: { extra: 1 }, envOverride: { DEPLOYER: fake } })).status).toBe(422);
+  });
+});
+
+// ビジュアルエディタの editorTrust の件数(GET /static/status)。本物の deployer の中身(test/real-deployer.ts)から公開の応答まで
+describe("GET /static/status の editorTrust", () => {
+  const ADMIN_A = "https://admin-a.example.com";
+  const ADMIN_B = "https://admin-b.example.com";
+  type Real = ReturnType<typeof realDeployer>;
+  type Health = Record<string, unknown> & {
+    editorTrust: { match: number; stale: number; missing: number; pending: number; removing: number; computedAt: string } | null;
+    editorTrustUnavailable: string | null;
+    forcePending: boolean;
+    publishedSites: number;
+  };
+  const statusAt = async (o: Owner, d: StaticDeployer, adminUrl: string) => (await getStatus(o.token, { DEPLOYER: d, AB_ADMIN_URL: adminUrl })) as Health;
+  /** 作り直しの完了(デプロイの手順の条件 + 強制の配置の待ちが無い)。computedAt は見ない */
+  const rebuildDone = (h: Health) =>
+    h.editorTrust !== null &&
+    h.editorTrust.match === h.publishedSites &&
+    h.editorTrust.stale === 0 &&
+    h.editorTrust.missing === 0 &&
+    h.editorTrust.pending === 0 &&
+    (["pendingSites", "mismatchSites", "unknownSites", "undeliveredSites"] as const).every((k) => (h[k] as string[]).length === 0) &&
+    h.lastError === null &&
+    h.forcePending === false;
+  /** 作り直しを 1 頁だけ進める(配置は待たない)。戻り値は応答 */
+  const rebuildPage = (o: Owner, d: Real, adminUrl: string, after: string | null) =>
+    postRebuild(o.token, { DEPLOYER: d, AB_ADMIN_URL: adminUrl }, after ? { after } : {});
+  /** 作り直しを全頁進めて配る */
+  async function rebuildAll(o: Owner, d: Real, adminUrl: string) {
+    let after: string | null = null;
+    const failed: unknown[] = [];
+    do {
+      const r = await rebuildPage(o, d, adminUrl, after);
+      failed.push(...(r.failed as unknown[]));
+      after = r.next as string | null;
+    } while (after !== null);
+    await d.tick();
+    return failed;
+  }
+  /** 公開中のサイトを n 個(1 個を API で公開して D1 で写す)。どれも初めての公開の猶予の外 */
+  async function manySites(o: Owner, n: number): Promise<string[]> {
+    const [src] = (await publishedSites(o, 1)) as [string];
+    const ids = [src, ...(n > 1 ? await cloneSites(src, n - 1, "site_c") : [])];
+    await env.DB.prepare("update sites set last_activated_at = ?").bind(twoMinAgo()).run();
+    return sorted(ids);
+  }
+
+  it("editor_trust_rebaked_for_all_sites_after_admin_url_change", async () => {
+    const o = await setupOwner();
+    const ids = await manySites(o, STATIC_REBUILD_PAGE + 1); // 2 頁
+    const d = realDeployer();
+    const n = ids.length;
+
+    // 移行: editorTrust を焼かない形で配った(古い形)サイトは、値が無い(missing)
+    expect(await rebuildAll(o, d, "http://admin.example")).toEqual([]);
+    expect((await statusAt(o, d, ADMIN_A)).editorTrust).toMatchObject({ match: 0, stale: 0, missing: n, pending: 0, removing: 0 });
+
+    // 今の管理画面の値で作り直すと全件一致(完了)
+    expect(await rebuildAll(o, d, ADMIN_A)).toEqual([]);
+    const done = await statusAt(o, d, ADMIN_A);
+    expect(done.editorTrust).toMatchObject({ match: n, stale: 0, missing: 0, pending: 0, removing: 0 });
+    expect(Number.isFinite(Date.parse(done.editorTrust!.computedAt))).toBe(true);
+    expect(rebuildDone(done)).toBe(true);
+
+    // AB_ADMIN_URL を変えると、古い origin の値を配ったサイトはすべて古い値(stale = 公開中のサイトの数)
+    const changed = await statusAt(o, d, ADMIN_B);
+    expect(changed.editorTrust).toMatchObject({ match: 0, stale: n, missing: 0, pending: 0 });
+    expect(changed.editorTrust!.stale).toBe(changed.publishedSites);
+    // 印の立ったサイトは今の入力(新しい origin の値)の digest と比べるので、作り直しまでは食い違いに数える(比べる頁の 25 件まで)。帯も出る
+    expect(changed.mismatchSites).toHaveLength(STATIC_REBUILD_PAGE);
+    expect(changed.needsAttention).toBe(true);
+    expect(rebuildDone(changed)).toBe(false);
+
+    // 作り直しは各サイトに新しい世代を作って依頼する(同じ世代で値だけ違う依頼にしない。deployer は新しくない世代を捨てる)
+    const before = new Map((await d.instanceStatus()).sites.map((s) => [s.siteId, s.accepted]));
+    const batchesBefore = d.batches.length;
+    const page1 = await rebuildPage(o, d, ADMIN_B, null);
+    expect(page1).toMatchObject({ requested: STATIC_REBUILD_PAGE, failed: [], next: ids[STATIC_REBUILD_PAGE - 1] });
+    for (const el of d.batches.slice(batchesBefore).flatMap((b) => b.sites)) {
+      expect(compareGeneration(el.generation, before.get(el.siteId)!)).toBeGreaterThan(0);
+      expect("editorTrust" in el && el.editorTrust).toBe(await editorTrustOf(el.siteId, ADMIN_B));
+    }
+    // 受け付けた直後(配置の前)は、強制の配置の待ちと更新待ちが残る
+    const accepted = await statusAt(o, d, ADMIN_B);
+    expect(accepted.forcePending).toBe(true);
+    expect(accepted.editorTrust).toMatchObject({ match: 0, pending: STATIC_REBUILD_PAGE, stale: 1 });
+    expect(rebuildDone(accepted)).toBe(false);
+    // 1 頁目だけを配った時点では、一致は全件にならない
+    await d.tick();
+    const half = await statusAt(o, d, ADMIN_B);
+    expect(half.editorTrust).toMatchObject({ match: STATIC_REBUILD_PAGE, stale: 1, pending: 0 });
+    expect(half.forcePending).toBe(false);
+    expect(rebuildDone(half)).toBe(false);
+    // 2 頁目で全件一致
+    expect(await rebuildPage(o, d, ADMIN_B, page1.next as string)).toMatchObject({ requested: 1, failed: [], next: null });
+    await d.tick();
+    expect(rebuildDone(await statusAt(o, d, ADMIN_B))).toBe(true);
+
+    // 元に戻す(ロールバック)と、再び古い値
+    expect((await statusAt(o, d, ADMIN_A)).editorTrust).toMatchObject({ match: 0, stale: n });
+
+    // 途中で失敗した分(5 件の一括の依頼が届かない)は残り、送り直すと全件一致
+    d.failBatches(1);
+    const failed = await rebuildAll(o, d, ADMIN_A);
+    expect(failed).toHaveLength(5);
+    const partial = await statusAt(o, d, ADMIN_A);
+    expect(partial.editorTrust).toMatchObject({ match: n - 5, stale: 5 });
+    expect(partial.undeliveredSites).toHaveLength(5);
+    expect(rebuildDone(partial)).toBe(false);
+    expect(await rebuildAll(o, d, ADMIN_A)).toEqual([]);
+    expect(rebuildDone(await statusAt(o, d, ADMIN_A))).toBe(true);
+
+    // 削除の途中(墓標を受け付けたが、配置が失敗してまだ消えていない)のサイトは removing に出る(一致の数からは外れる)
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    d.failDeploy(1);
+    expect((await call("DELETE", `/sites/${ids[0]}`, { token: o.token, envOverride: { DEPLOYER: d, AB_ADMIN_URL: ADMIN_A } })).status).toBe(204);
+    const removing = await statusAt(o, d, ADMIN_A);
+    expect(removing.editorTrust).toMatchObject({ match: n - 1, stale: 0, missing: 0, pending: 0, removing: 1 });
+    expect(removing.removingSites).toEqual([ids[0]]);
+  }, 60_000);
+
+  it("deployer の入口から公開の応答まで: 成功・古い deployer・集計だけの失敗・通信の失敗。応答に adminOrigin を出さない", async () => {
+    const o = await setupOwner();
+    const [s] = (await publishedSites(o, 1)) as [string];
+    const d = realDeployer();
+    await rebuildAll(o, d, ADMIN_A);
+
+    // 成功: 件数と computedAt。adminOrigin(とその値)は応答に無い
+    const res = await call("GET", "/static/status", { token: o.token, envOverride: { DEPLOYER: d, AB_ADMIN_URL: `${ADMIN_A}/` } });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(text).not.toContain("adminOrigin");
+    expect(text).not.toContain("admin-a.example.com");
+    const ok = JSON.parse(text) as Health;
+    expect(ok.editorTrust).toEqual({ match: 1, stale: 0, missing: 0, pending: 0, removing: 0, computedAt: expect.any(String) });
+    expect(ok.editorTrustUnavailable).toBeNull();
+    expect(d.statusCalls.at(-1)).toEqual({ adminOrigin: ADMIN_A });
+
+    // 古い deployer(editorTrust・forcePending の欄が無い)
+    const old: StaticDeployer = {
+      ...d,
+      instanceStatus: async (opts) => {
+        const { editorTrust: _t, forcePending: _f, ...rest } = await d.instanceStatus(opts);
+        return rest;
+      },
+    };
+    expect(await statusAt(o, old, ADMIN_A)).toMatchObject({ editorTrust: null, editorTrustUnavailable: "deployer_old", forcePending: false, pendingSites: [] });
+
+    // 集計だけの失敗(state "failed"): ほかの欄は返る
+    d.failCount(true);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await statusAt(o, d, "https://admin-c.example.com")).toMatchObject({ editorTrust: null, editorTrustUnavailable: "failed", publishedSites: 1, pendingSites: [] });
+    d.failCount(false);
+
+    // 返った adminOrigin が渡した値と違えば、件数を使わない
+    const other: StaticDeployer = {
+      ...d,
+      instanceStatus: async () => d.instanceStatus({ adminOrigin: ADMIN_B }),
+    };
+    expect(await statusAt(o, other, ADMIN_A)).toMatchObject({ editorTrust: null, editorTrustUnavailable: "failed" });
+
+    // AB_ADMIN_URL が使えなければ adminOrigin を渡さず、理由は admin_url_unusable
+    for (const bad of ["http://admin.example", "not a url"]) {
+      expect(await statusAt(o, d, bad)).toMatchObject({ editorTrust: null, editorTrustUnavailable: "admin_url_unusable" });
+      expect(d.statusCalls.at(-1)).toBeUndefined();
+    }
+
+    // 通信の失敗は今の契約どおり 503
+    const down: StaticDeployer = { ...d, instanceStatus: async () => Promise.reject(new Error("binding down")) };
+    const failedRes = await call("GET", "/static/status", { token: o.token, envOverride: { DEPLOYER: down, AB_ADMIN_URL: ADMIN_A } });
+    expect(failedRes.status).toBe(503);
+    expect((await json(failedRes)).error).toBe("static_deployer_unavailable");
+    expect(s).toBeTruthy();
+  });
+
+  it("forcePending が boolean でない deployer の応答では、editorTrust を failed にする(件数を使わない)", async () => {
+    const o = await setupOwner();
+    await publishedSites(o, 1);
+    const d = realDeployer();
+    await rebuildAll(o, d, ADMIN_A);
+    expect((await statusAt(o, d, ADMIN_A)).editorTrust).toMatchObject({ match: 1 });
+    for (const bad of [undefined, "false", 0, null]) {
+      const odd: StaticDeployer = {
+        ...d,
+        instanceStatus: async (opts) => {
+          const { forcePending: _f, ...rest } = await d.instanceStatus(opts);
+          return (bad === undefined ? rest : { ...rest, forcePending: bad }) as StaticInstanceStatus;
+        },
+      };
+      expect(await statusAt(o, odd, ADMIN_A), String(bad)).toMatchObject({ editorTrust: null, editorTrustUnavailable: "failed", forcePending: false, publishedSites: 1 });
+    }
+  });
+
+  // 比べる道(状態の GET・自己修復・Cron)で、期待の editorTrust を計算できなかったとき。設定で値が無い(AB_ADMIN_URL が使えない)のとは分ける
+  for (const c of [
+    { label: "値を焼いて配った", deliveredWith: ADMIN_A, afterRestore: "match" },
+    { label: "値なしで配った", deliveredWith: "http://admin.example", afterRestore: "differs" },
+  ] as const) {
+    it(`比べる道で editorTrust を計算できないときは確かめられないとして、食い違いにも一致にもせず印を残す(${c.label})`, async () => {
+      const o = await setupOwner();
+      const [sid] = (await publishedSites(o, 1)) as [string];
+      await env.DB.prepare("update sites set last_activated_at = ?").bind(twoMinAgo()).run();
+      const fake = fakeDeployer();
+      await settled(fake, sid, { ...testEnv, AB_ADMIN_URL: c.deliveredWith } as Env);
+      expect((await siteRow(sid)).static_stale).toBe(1);
+      const envA = { ...testEnv, DEPLOYER: fake, AB_ADMIN_URL: ADMIN_A } as Env;
+      const errors = errorLog();
+      const spy = vi.spyOn(editorTrustCompute, "fn").mockRejectedValue(new Error("digest failed"));
+      // 状態の GET: 食い違いに数えない
+      expect(await getStatus(o.token, { DEPLOYER: fake, AB_ADMIN_URL: ADMIN_A })).toMatchObject({ mismatchSites: [], needsAttention: false });
+      // 自己修復: 食い違いとも言わず、印を下ろさない
+      expect(await reconcileStatic(envA, db(), await siteRow(sid), () => {})).toEqual({ stale: true, mismatch: false });
+      expect((await siteRow(sid)).static_stale).toBe(1);
+      // Cron: 印を下ろさない
+      await runCron(envA, Date.now(), [staticReconcileJob]);
+      expect((await siteRow(sid)).static_stale).toBe(1);
+      expect(errors.messages()).toContain("editor trust compute failed");
+      // 計算が戻ると、次の回に確かめ直す
+      spy.mockRestore();
+      if (c.afterRestore === "match") {
+        expect(await reconcileStatic(envA, db(), await siteRow(sid), () => {})).toEqual({ stale: false, mismatch: false });
+      } else {
+        expect(await reconcileStatic(envA, db(), await siteRow(sid), () => {})).toEqual({ stale: true, mismatch: true });
+        expect((await getStatus(o.token, { DEPLOYER: fake, AB_ADMIN_URL: ADMIN_A })).mismatchSites).toEqual([sid]);
+      }
+    });
+  }
+
+  it("adminOrigin を渡すのは GET /static/status だけ(作り直しは渡さない)", async () => {
+    const o = await setupOwner();
+    await publishedSites(o, 1);
+    const fake = fakeDeployer();
+    await getStatus(o.token, { DEPLOYER: fake, AB_ADMIN_URL: ADMIN_A });
+    expect(fake.statusCalls).toEqual([{ adminOrigin: ADMIN_A }]);
+    await postRebuild(o.token, { DEPLOYER: fake, AB_ADMIN_URL: ADMIN_A });
+    expect(fake.statusCalls).toEqual([{ adminOrigin: ADMIN_A }, undefined]); // 引数なしで呼ぶ
+  });
+
+  it("作り直しの完了の例: 公開 0 件・既に全件一致での作り直し・欠けと余分の相殺", async () => {
+    // 公開 0 件の導入: 一致 0 = publishedSites 0 で、残りも空なので完了
+    const o = await setupOwner();
+    const d = realDeployer();
+    const empty = await statusAt(o, d, ADMIN_A);
+    expect(empty).toMatchObject({ publishedSites: 0, editorTrust: { match: 0, stale: 0, missing: 0, pending: 0, removing: 0 } });
+    expect(rebuildDone(empty)).toBe(true);
+
+    // 既に全件一致の状態での作り直し: 受け付けた直後は pendingSites と強制の配置の待ちが残るので完了にならない
+    const [a, b] = (await publishedSites(o, 2)) as [string, string];
+    await env.DB.prepare("update sites set last_activated_at = ?").bind(twoMinAgo()).run();
+    await rebuildAll(o, d, ADMIN_A);
+    expect(rebuildDone(await statusAt(o, d, ADMIN_A))).toBe(true);
+    await rebuildPage(o, d, ADMIN_A, null);
+    const justAccepted = await statusAt(o, d, ADMIN_A);
+    expect(justAccepted.pendingSites).toEqual(sorted([a, b]));
+    expect(justAccepted.forcePending).toBe(true);
+    expect(rebuildDone(justAccepted)).toBe(false);
+    await d.tick();
+    expect(rebuildDone(await statusAt(o, d, ADMIN_A))).toBe(true);
+  });
+
+  it("作り直しの完了の例: 欠けた公開中のサイトと D1 に無い余分な配信サイトの相殺", async () => {
+    // 公開中の b が deployer に無く、D1 に無いサイト x が配られている。一致の数は publishedSites と同じでも完了にならない
+    const o2 = await setupOwner();
+    const d2 = realDeployer();
+    const [a2, b2] = (await publishedSites(o2, 2)) as [string, string];
+    await env.DB.prepare("update sites set last_activated_at = ?").bind(twoMinAgo()).run();
+    const envA = { ...testEnv, DEPLOYER: d2, AB_ADMIN_URL: ADMIN_A } as Env;
+    expect((await requestStaticDeploy(envA, db(), a2)).state).toBe("deployed");
+    const inA = await staticInputOf(a2, envA);
+    const x = "site_extra";
+    const res = await d2.redeploySite({
+      protocol: 1,
+      siteId: x,
+      generation: { epoch: 1, seq: 1 },
+      config: { ...(inA.config as object), siteId: x },
+      settings: { ...(inA.settings as object), siteId: x },
+      apiBase: inA.apiBase,
+      editorTrust: await editorTrustOf(x, ADMIN_A),
+    });
+    expect(res.state).toBe("deployed");
+    const offset = await statusAt(o2, d2, ADMIN_A);
+    expect(offset.editorTrust).toMatchObject({ match: 2, stale: 0, missing: 0, pending: 0 });
+    expect(offset.publishedSites).toBe(2);
+    expect(offset.unknownSites).toEqual([b2]);
+    expect(offset.mismatchSites).toEqual([x]);
+    expect(rebuildDone(offset)).toBe(false);
   });
 });

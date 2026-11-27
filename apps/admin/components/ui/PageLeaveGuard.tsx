@@ -32,8 +32,17 @@ const UPLOADING = {
   tone: "primary",
 } as const;
 
+/** 「要素を選ぶ」のページの窓を開いている間に離れる(窓が閉じるまで。未保存の変更が無いときだけこの文言) */
+const EDITOR_WINDOW = { title: "ページの窓を開いています", body: "この画面を離れると、ページとのつながりが切れます", confirmLabel: "移動する", cancelLabel: "とどまる", tone: "primary" } as const;
+
 /** 確認の種類ごとの文言(B173 第 2 段) */
-const PROMPTS: Record<NonNullable<ReturnType<typeof leavePromptKind>>, ConfirmOptions> = { saving: SAVING, issuedKey: ISSUED_KEY, uploading: UPLOADING, unsaved: UNSAVED };
+const PROMPTS: Record<NonNullable<ReturnType<typeof leavePromptKind>>, ConfirmOptions> = {
+  saving: SAVING,
+  issuedKey: ISSUED_KEY,
+  uploading: UPLOADING,
+  unsaved: UNSAVED,
+  editorWindow: EDITOR_WINDOW,
+};
 
 /** event の時点の store で、まだ確認が要るか */
 function isGuardedNow(): boolean {
@@ -44,7 +53,7 @@ function isGuardedNow(): boolean {
  * 離れる前の確認(B173 第 1 段)。app/w/layout.tsx に 1 つだけ置く。
  * どこかの節(BusyScope)に未保存の変更があるか・保存の途中か・未保存とは別の確認の種類(prompt。発行したキーを控えていない)を持つ間だけ、
  * リンク・ログアウト・再読み込み(useLeaveGuard)とブラウザの戻る・進む(lib/popstate-guard.ts)を止めて確認を出す。
- * 文言は 保存の途中 > prompt > 未保存 の順で選ぶ(feedback-store の leavePromptKind)。
+ * 文言は 保存の途中 > prompt(issuedKey・uploading) > 未保存 > editorWindow の順で選ぶ(feedback-store の leavePromptKind)。
  * 文言は止めた時点の store の値で選ぶ(描画の時点の値だと、保存が終わった直後の操作で古い文言になるため)
  */
 export function PageLeaveGuard() {

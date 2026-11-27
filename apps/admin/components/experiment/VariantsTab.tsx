@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
-import type { AnalyticsSettings, Variant } from "@/lib/types";
+import type { AnalyticsSettings, Site, Variant } from "@/lib/types";
 import type { ImageFieldMode } from "@/lib/images";
 import type { TabProps } from "@/lib/experiment-draft";
 import { nextVariantId } from "@/lib/variant-id";
@@ -20,13 +20,16 @@ const withWeights = (variants: Variant[], weights: number[]): Variant[] => varia
  * 外部計測のカードの開閉(cardOpen)は ExperimentEditor の外枠が持つ(保存の後の作り直し・タブの往復をまたいで残す)
  */
 export function VariantsTab({
-  draft, set, ro, experimentId, variantsLocked, memoRo, pageUrl, imageMode, single, selected, onSelect, animate, names, savedVariants, cardOpen, onCardOpen, emptyHtml, saveTried = false,
+  draft, set, ro, experimentId, variantsLocked, memoRo, pageUrl, site, canPick, imageMode, single, selected, onSelect, animate, names, savedVariants, cardOpen, onCardOpen, emptyHtml, saveTried = false,
 }: TabProps & {
   experimentId: string;
   variantsLocked: boolean;
   /** メモの欄を閉じるか(省いたら ro と同じ) */
   memoRo?: boolean;
   pageUrl: string | null;
+  site: Site;
+  /** 変更のカードに「要素を選ぶ」を出すか(編集者以上) */
+  canPick: boolean;
   imageMode: ImageFieldMode;
   single: boolean;
   selected: string | null;
@@ -163,6 +166,8 @@ export function VariantsTab({
               variantsLocked={variantsLocked}
               memoDisabled={memoRo ?? ro}
               pageUrl={pageUrl}
+              site={site}
+              canPick={canPick}
               imageMode={imageMode}
               single={single}
               removable={!single && variants.length > 2}

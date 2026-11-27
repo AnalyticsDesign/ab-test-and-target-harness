@@ -1,5 +1,5 @@
 "use client";
-import type { Change } from "@/lib/types";
+import type { Change, Site } from "@/lib/types";
 import { insertIndent } from "@/lib/code-textarea";
 import { changeTypeOptions } from "@/lib/capabilities";
 import type { ImageFieldMode } from "@/lib/images";
@@ -7,6 +7,7 @@ import type { KeyboardEvent } from "react";
 import { Picker } from "./ui/Picker";
 import { ImageField } from "./images/ImageField";
 import { useSiteAssets } from "./images/SiteAssetsProvider";
+import { PickButton, PickDropNotice } from "./editor/PickButton";
 
 const TYPES: Array<{ t: Change["type"]; label: string; code?: boolean }> = [
   { t: "TEXT", label: "TEXT(textContent を置換)" },
@@ -39,6 +40,10 @@ export function ChangeEditor({
   onChange,
   onRemove,
   disabled,
+  pageUrl,
+  site,
+  canPick,
+  variantId,
   imageMode,
   error,
 }: {
@@ -46,13 +51,21 @@ export function ChangeEditor({
   onChange: (c: Change) => void;
   onRemove: () => void;
   disabled?: boolean;
+  /** 「要素を選ぶ」で開くページ(対象 URL から決まらなければ null。押すと URL の入力を出す) */
   pageUrl: string | null;
+  site: Site;
+  /** 「要素を選ぶ」を出すか(編集者以上) */
+  canPick: boolean;
+  /** このカードのパターンの ID(「要素を選ぶ」の対象を(パターン・変更)の組で決めるため) */
+  variantId: string;
   /** picker = 選ぶ窓の欄 / url = URL の入力(R2 なし・アップローダーあり)/ off = IMAGE を新しく選べない(既存の IMAGE は URL の入力のまま) */
   imageMode: ImageFieldMode;
   /** HTML の欄のエラー(B8: 保存の前に空の HTML を見つけたとき、呼び出し側が「HTML を入力してください」を渡す) */
   error?: string;
 }) {
   const allowed = changeTypeOptions(imageMode !== "off", change.type);
+  // 「要素を選ぶ」は編集者以上で、セレクタを持つ種類(CSS 以外)だけ
+  const showPick = canPick && change.type !== "CSS";
   const siteAssets = useSiteAssets();
   const p = change.payload as Record<string, string | boolean>;
   const setP = (patch: Record<string, unknown>) => onChange({ ...change, payload: { ...change.payload, ...patch } });
@@ -97,9 +110,12 @@ export function ChangeEditor({
         <label className="field">
           <span className="field-label">セレクタ(500 字以内)</span>
           <input value={change.selector ?? ""} maxLength={500} disabled={disabled} onChange={(e) => onChange({ ...change, selector: e.target.value })} />
-          <span className="muted">ブラウザの開発者ツールで要素を調べ、CSS セレクタを入力してください。</span>
+          <span className="muted">{showPick ? "『要素を選ぶ』でページの要素を選ぶか、セレクタを入力してください。" : "ブラウザの開発者ツールで要素を調べ、CSS セレクタを入力してください。"}</span>
         </label>
       ) : null}
+      {showPick ? <PickButton site={site} pageUrl={pageUrl} change={change} variantId={variantId} disabled={disabled} /> : null}
+      {/* 「要素を選ぶ」の後に CSS へ替えたカードでも、捨てた値の 1 行は出す(ボタンは出さない) */}
+      {canPick && !showPick ? <PickDropNotice variantId={variantId} changeId={change.id} /> : null}
       {change.type === "TEXT" ? (
         <label className="field">
           <span className="field-label">テキスト</span>

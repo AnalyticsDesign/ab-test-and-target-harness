@@ -25,6 +25,7 @@ import { EvaluationPlanTab } from "./experiment/EvaluationPlanTab";
 import { ResultsTab } from "./experiment/ResultsTab";
 import { HistoryTab } from "./experiment/HistoryTab";
 import { StopDialog, StopNotices } from "./experiment/StopDialog";
+import { EditorLinkContext, useEditorLink } from "./editor/PickButton";
 import { SiteAssetsProvider } from "./images/SiteAssetsProvider";
 import type { ResultsResponse } from "@/lib/results-view";
 import type { StopMessage } from "@/lib/stop-dialog";
@@ -516,7 +517,22 @@ function ExperimentEditorBody({
   const memoRo = !canEdit || busy;
   const tabProps = { draft, set, ro };
   const archivedBanner = archivedTestBanner(experiment);
-  return (
+  // 「要素を選ぶ」のつなぎはこの画面に 1 つ(カードごとに持たない。パターンのタブを離れても窓とのつながりを保つ)。
+  // 受け取った値は受けた時点の下書きと ro(権限・保存中・アーカイブ済み)で確かめ、対象カードのセレクタだけを変える
+  const updateVariants = useCallback(
+    (fn: (vs: Draft["variants"]) => Draft["variants"]) => {
+      setDraft((d) => {
+        const next = fn(d.variants);
+        return next === d.variants ? d : { ...d, variants: next };
+      });
+      setSavedNotice(null);
+    },
+    [setDraft],
+  );
+  // ro と同じ条件を、捨てた値の理由に分けて渡す(保存中・終了した・権限)
+  const pickBlocked = busy ? "saving" : experiment.status === "archived" ? "archived" : !canEdit ? "readonly" : null;
+  const editorLink = useEditorLink({ site, experimentId: experiment.id, variants, blocked: pickBlocked, updateVariants });
+  const content = (
     <div>
       {archivedBanner ? (
         <p className="banner-warn" role="note" data-testid="archived-test-banner">
@@ -635,6 +651,8 @@ function ExperimentEditorBody({
             experimentId={experiment.id}
             variantsLocked={variantsLocked}
             pageUrl={pageUrl}
+            site={site}
+            canPick={canEdit}
             imageMode={imageMode}
             single={experiment.kind === "single"}
             selected={variant}
@@ -684,4 +702,5 @@ function ExperimentEditorBody({
       ) : null}
     </div>
   );
+  return <EditorLinkContext.Provider value={editorLink}>{content}</EditorLinkContext.Provider>;
 }

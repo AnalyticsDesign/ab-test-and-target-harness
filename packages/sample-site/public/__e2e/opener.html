@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <title>WTT editor opener (E2E)</title>
+</head>
+<body>
+  <!--
+    ビジュアルエディタの E2E(e2e/editor.spec.ts)の試しの opener。server.mjs は 4174 番の口でだけ配る(http://127.0.0.1:4174)。
+    fixture の CLI の --admin-origin http://127.0.0.1:4174 で、site_demo の配信ファイルはこの origin の editorTrust を持つ。
+    管理画面と同じ手順で、開いた窓の hello に hello-ack を返し、ready に付いた端で init を送り、ping に pong を返す。届いた手紙は window.__opener に残す
+  -->
+  <button id="open" type="button">開く</button>
+  <script>
+    (() => {
+      const log = [];
+      window.__opener = log;
+      const target = new URLSearchParams(location.search).get("target");
+      const pageOrigin = new URL(target).origin;
+      const nonce = /~edit\.([A-Za-z0-9_-]{22})$/.exec(target)[1];
+      let w = null;
+      document.getElementById("open").addEventListener("click", () => {
+        w = window.open(target, "wtt-e2e-editor");
+      });
+      const env = () => ({ wtt: "editor", v: 1, nonce });
+      window.addEventListener("message", (e) => {
+        const d = e.data;
+        if (!d || typeof d !== "object" || d.wtt !== "editor" || e.source !== w || e.origin !== pageOrigin || d.nonce !== nonce) return;
+        log.push({ got: d.type, origin: e.origin, ports: e.ports.length });
+        if (d.type === "hello") w.postMessage({ ...env(), type: "hello-ack" }, pageOrigin);
+        if (d.type === "ready" && e.ports[0]) {
+          const port = e.ports[0];
+          port.onmessage = (m) => {
+            const x = m.data;
+            if (!x || x.wtt !== "editor" || x.nonce !== nonce) return;
+            log.push({ got: x.type, via: "port" });
+            if (x.type === "ping") port.postMessage({ ...env(), type: "pong" });
+          };
+          port.postMessage({ ...env(), type: "init", mode: "pick", siteId: d.siteId, forChange: "e2e", runCode: false });
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
-import { createPreviewEngine, parsePreviewHash } from "../src/preview";
+import { createPreviewEngine, parseEditorRequest, parsePreviewHash } from "../src/preview";
 import { createRuntime, type RuntimeDeps } from "../src/runtime";
 import { baseConfig, baseSettings } from "./fixtures";
 import { executableDocument, spyPageConsoleError } from "./dom";
@@ -82,7 +82,7 @@ describe("parsePreviewHash (spec §12.3 (a) / 決定 39 (4) (9))", () => {
     // "=" で始まらない残りも 1 つの不正な要求として扱う
     expect(parsePreviewHash("#__ab_previewX")).toEqual({
       preview: true,
-      requests: [{ experimentId: "X", variantId: "", error: "invalid preview request" }],
+      requests: [{ experimentId: "X", variantId: "", error: "invalid preview request", bare: true }],
     });
     // 同一 Experiment の 2 つ目以降は duplicate(最初の指定だけを採用する)
     expect(parsePreviewHash("#__ab_preview=exp_a:B,exp_a:A")).toEqual({
@@ -92,6 +92,36 @@ describe("parsePreviewHash (spec §12.3 (a) / 決定 39 (4) (9))", () => {
         { experimentId: "exp_a", variantId: "A", error: "duplicate experiment" },
       ],
     });
+  });
+});
+
+describe("parseEditorRequest(ビジュアルエディタの入口 `~edit.<n>[.<t>]`)", () => {
+  const N = "AAAAAAAAAAAAAAAAAAAAAA"; // 22 字の base64url
+  const M = "BBBBBBBBBBBBBBBBBBBBBB";
+  const T = "tttttttttttttttttttt_-";
+  const req = (hash: string) => parseEditorRequest(parsePreviewHash(hash).requests);
+
+  it("editor_request_reads_first_edit_item", () => {
+    expect(req(`#__ab_preview=~edit.${N}`)).toEqual({ nonce: N });
+    expect(req(`#__ab_preview=~edit.${N}.${T}`)).toEqual({ nonce: N, reload: T });
+    // 正しい <n> と短すぎる <t> は <t> を捨てる(段 1 では <t> を使わない)
+    expect(req(`#__ab_preview=~edit.${N}.short`)).toEqual({ nonce: N });
+    // <n> が形に合わなければ起動しない
+    expect(req("#__ab_preview=~edit.short")).toBeNull();
+    expect(req(`#__ab_preview=~edit.${N}x`)).toBeNull();
+    expect(req("#__ab_preview=~pick.x")).toBeNull();
+    // ~edit. は 1 つだけ受ける(最初の 1 つ)
+    expect(req(`#__ab_preview=exp:B,~edit.${N},~edit.${M}`)).toEqual({ nonce: N });
+    expect(req(`#__ab_preview=~edit.short,~edit.${M}`)).toBeNull(); // 最初が不正なら後ろへは進まない
+    // ":" を含む項目は Experiment の指定で、エディタの入口ではない
+    expect(req(`#__ab_preview=~edit.${N}:B`)).toBeNull();
+    expect(req("#__ab_preview=exp:B")).toBeNull();
+  });
+
+  it("`=` を欠くフラグメントではエディタを起動しない(隔離モードには入る)", () => {
+    expect(req(`#__ab_preview~edit.${N}`)).toBeNull();
+    expect(req(`#__ab_preview~edit.${N}.${T}`)).toBeNull();
+    expect(parsePreviewHash(`#__ab_preview~edit.${N}`).preview).toBe(true);
   });
 });
 
@@ -216,6 +246,21 @@ describe("preview mode (spec §12.3 (a) / §10.8)", () => {
     expect(document.querySelector(".hero-title")!.textContent).toBe("元");
     expect((window as unknown as { dataLayer: unknown[] }).dataLayer).toHaveLength(0);
     expect(document.cookie).toBe("");
+  });
+
+  it("preview_report_omits_feature_items(~edit. の行は report に出さず、exp:B の行はそのまま)", () => {
+    const api = createRuntime(previewDeps("#__ab_preview=exp_preview:vB,~edit.AAAAAAAAAAAAAAAAAAAAAA"), { config: previewConfig, settings: baseSettings });
+    const report = api.getPreviewReport()!;
+    expect(report.some((r) => r.experimentId.startsWith("~"))).toBe(false);
+    expect(report).toHaveLength(1);
+    expect(report[0]!.experimentId).toBe("exp_preview");
+    expect(report[0]!.variantId).toBe("vB");
+    expect(document.querySelector(".preview-title")!.textContent).toBe("適用");
+  });
+
+  it("`=` を欠く `#__ab_preview~edit.<n>` は機能の起動ではなく、不正な要求の行として report に出る", () => {
+    const api = createRuntime(previewDeps("#__ab_preview~edit.AAAAAAAAAAAAAAAAAAAAAA"), { config: previewConfig, settings: baseSettings });
+    expect(api.getPreviewReport()).toEqual([{ experimentId: "~edit.AAAAAAAAAAAAAAAAAAAAAA", variantId: "", changes: [], error: "invalid preview request" }]);
   });
 
   it("preview_reports_duplicate_experiment", () => {

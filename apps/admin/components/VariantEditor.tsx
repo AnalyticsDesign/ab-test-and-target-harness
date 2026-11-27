@@ -1,5 +1,5 @@
 "use client";
-import type { AnalyticsSettings, Change, Variant } from "@/lib/types";
+import type { AnalyticsSettings, Change, Site, Variant } from "@/lib/types";
 import type { ImageFieldMode } from "@/lib/images";
 import { analyticsValueErrors, shownValueErrors } from "@/lib/analytics-values";
 import { outputKeyCount, variantAnalyticsBadge } from "@/lib/analytics-badges";
@@ -29,6 +29,8 @@ export function VariantEditor({
   variantsLocked,
   memoDisabled,
   pageUrl,
+  site,
+  canPick,
   removable,
   imageMode,
   single,
@@ -56,6 +58,9 @@ export function VariantEditor({
   /** メモの欄を閉じるか(メモは状態にかかわらず編集できる。閲覧者は不可) */
   memoDisabled: boolean;
   pageUrl: string | null;
+  site: Site;
+  /** 変更のカードに「要素を選ぶ」を出すか(編集者以上) */
+  canPick: boolean;
   removable: boolean;
   /** 決定 43 (6)・B68: picker = 「画像の変更を追加」で選ぶ窓 / url = 空の IMAGE を足す(URL を貼る)/ off = IMAGE の種類を出さず、代替の一文を出す */
   imageMode: ImageFieldMode;
@@ -166,6 +171,9 @@ export function VariantEditor({
                 change={c}
                 disabled={disabled}
                 pageUrl={pageUrl}
+                site={site}
+                canPick={canPick}
+                variantId={variant.id}
                 imageMode={imageMode}
                 error={i === emptyHtmlIndex ? "HTML を入力してください" : undefined}
                 onChange={(next) => onChange({ ...variant, changes: variant.changes.map((x, j) => (j === i ? next : x)) })}

@@ -9,12 +9,11 @@ import {
   type StaticGeneration,
   type StaticInstanceStatus,
 } from "@wtt/core";
-import { edgeOrigin } from "./capabilities";
 import type { Db, SiteRow } from "./db";
+import { editorTrustView, type EditorTrustView } from "./editor-trust";
 import type { Env } from "./env";
 import { ApiError } from "./errors";
-import { siteToSettings } from "./site-settings";
-import { aheadOf, compareContent, genOf, isTombstoneOver, recordDeployRequests, STATIC_WAIT_MS, withTimeout } from "./static-delivery";
+import { aheadOf, compareContent, compareInputFor, deployInputFor, genOf, isTombstoneOver, recordDeployRequests, STATIC_WAIT_MS, withTimeout } from "./static-delivery";
 import { NOT_FROZEN_SQL } from "./write-freeze";
 
 /**
@@ -42,12 +41,18 @@ const deployerUnavailable = (reason: "not_configured" | "unreachable", detail?: 
     ...(detail !== undefined ? { detail: String(detail) } : {}),
   });
 
-/** デプロイ専用の Worker の全サイトの状態を 1 回読む。binding が無い・失敗・待ち切れないときは 503 static_deployer_unavailable を投げる(K21) */
-export async function readInstanceStatus(env: Env): Promise<StaticInstanceStatus> {
+/**
+ * デプロイ専用の Worker の全サイトの状態を 1 回読む。binding が無い・失敗・待ち切れないときは 503 static_deployer_unavailable を投げる(K21)。
+ * adminOrigin = editorTrust の件数を数えさせる管理画面の origin。渡すのは GET /static/status だけ(件数を使うのはそこだけ)。
+ * 作り直しと Cron は渡さない(件数の計算が CPU の上限で落ちても、自動の直しと作り直しを巻き込まないため)。渡さなければ引数なしで呼ぶ
+ */
+export async function readInstanceStatus(env: Env, opts: { adminOrigin?: string | null } = {}): Promise<StaticInstanceStatus> {
   if (!env.DEPLOYER) throw deployerUnavailable("not_configured");
+  const deployer = env.DEPLOYER;
+  const adminOrigin = opts.adminOrigin ?? null;
   let st: StaticInstanceStatus | "timeout";
   try {
-    st = await withTimeout(env.DEPLOYER.instanceStatus(), STATIC_STATUS_TIMEOUT_MS);
+    st = await withTimeout(adminOrigin !== null ? deployer.instanceStatus({ adminOrigin }) : deployer.instanceStatus(), STATIC_STATUS_TIMEOUT_MS);
   } catch (e) {
     throw deployerUnavailable("unreachable", e);
   }
@@ -127,9 +132,15 @@ export type StaticReconcileTargets = {
   toClear: Array<{ id: string; created_at: number; static_epoch: number; static_seq: number; servedVersion: number }>;
 };
 
-/** K12: 状態の表。中身は inspectStaticHealth の health(D1 は最大 3 文) */
-export async function staticHealth(db: Db, status: StaticInstanceStatus, now: number, apiBase: string | null): Promise<StaticHealth> {
-  return (await inspectStaticHealth(db, status, now, apiBase)).health;
+/** GET /static/status の応答 = 状態の表 + editorTrust の件数(または null と理由)+ 強制の配置の待ち */
+export type StaticStatusResponse = StaticHealth & EditorTrustView;
+
+/**
+ * K12: 状態の表(GET /static/status)。中身は inspectStaticHealth の health(D1 は最大 3 文)と、instanceStatus が返した editorTrust の件数。
+ * adminOrigin = readInstanceStatus に渡した値(渡していなければ null)。件数は Cron と共有する inspectStaticHealth の外で写す
+ */
+export async function staticHealth(db: Db, status: StaticInstanceStatus, now: number, env: Env, adminOrigin: string | null): Promise<StaticStatusResponse> {
+  return { ...(await inspectStaticHealth(db, status, now, env)).health, ...editorTrustView(status, adminOrigin) };
 }
 
 /**
@@ -142,13 +153,14 @@ export async function staticHealth(db: Db, status: StaticInstanceStatus, now: nu
  * 同じ世代の digest の比較は、id の順に takeWithinPage の頁(25 件・config の合計のバイト数)まで(CX-01)。全サイトの作り直しの後は
  * すべての公開中のサイトに印が残るので、頁で切らないと 5 分ごとの帯の取得と 15 分ごとの Cron が全サイトの config を読んで digest を作り、
  * CPU と 1 文の結果の大きさがサイトの数に比例する。比べなかった行は食い違いに数えない(Cron が match の印を下ろすので、次の回に後ろの行へ進む)。
- * apiBase = edgeOrigin(env)(digest の入力。送る入力と同じ形にする)
+ * env = digest の入力を作る(compareInputFor。送る入力と同じ形: apiBase と editorTrust。比べる行ごとに editorTrust の SHA-256 が 1 回。
+ * 期待の editorTrust を計算できなかった行は確かめられないとして、食い違いにも一致にもしない(印は残り、次の回に比べ直す))
  */
 export async function inspectStaticHealth(
   db: Db,
   status: StaticInstanceStatus,
   now: number,
-  apiBase: string | null,
+  env: Env,
 ): Promise<{ health: StaticHealth } & StaticReconcileTargets> {
   const index = new Map(status.sites.map((s) => [s.siteId, s]));
   // 行の読み取り(1 文)。未公開の行も読む(未公開なのに配信ファイルがあるサイトと削除の途中の数)。
@@ -249,7 +261,7 @@ export async function inspectStaticHealth(
       if (!tomb && r.active_version !== null && r.static_removing === null && r.static_stale === 0) aheadToMark.push({ siteId: id, staticEpoch: r.static_epoch, staticSeq: r.static_seq });
     }
   }
-  // K23: 同じ世代で中身が違う。送る入力と同じ形(公開中の config・siteToSettings(行)・apiBase)の digest と比べる。
+  // K23: 同じ世代で中身が違う。送る入力と同じ形(compareInputFor: 公開中の config・siteToSettings(行)・apiBase・editorTrust)の digest と比べる。
   // 比べるのは id の順の頁(CX-01。上の inspectStaticHealth の説明)の分だけで、config の読み取りは 1 文のまま
   const compared = takeWithinPage([...digestCandidates].sort((a, b) => byId(a.id, b.id)), bytesOf).taken;
   if (compared.length > 0) {
@@ -259,9 +271,9 @@ export async function inspectStaticHealth(
       if (config === undefined) continue;
       let expected: string;
       try {
-        expected = await staticInputDigest({ config, settings: siteToSettings(row), apiBase });
+        expected = await staticInputDigest(await compareInputFor(env, row, config));
       } catch {
-        continue; // 作れない入力は確かめられない(食い違いとも言わない)
+        continue; // 作れない入力・期待の editorTrust を計算できない行は確かめられない(食い違いとも一致とも言わない。印を残す)
       }
       const content = compareContent(index.get(row.id)!, genOf(row), expected);
       if (content === "differs") mismatch.add(row.id);
@@ -405,7 +417,6 @@ export async function rebuildStaticFiles(
 
   // (a) の config は UPDATE が返した行の版で読む(後から別の公開が入っても、世代・config・記録する版が同じ組になる。CX-High-3)
   const configs = await configsByVersion(db, rows.filter((r) => r.active_version !== null).map((r) => [r.id, r.active_version!]));
-  const apiBase = edgeOrigin(env);
   const items: Item[] = [];
   for (const id of [...rowById.keys(), ...missing].sort(byId)) {
     const row = rowById.get(id);
@@ -425,7 +436,8 @@ export async function rebuildStaticFiles(
       out.failed.push({ siteId: id, reason: "no_publish_record" });
       continue;
     }
-    const input = { config, settings: siteToSettings(row), apiBase };
+    // requestStaticDeploy と同じ形の入力(editorTrust を含む。作れなければ欄ごと省く)。各サイトは上の UPDATE で新しい世代になっている
+    const input = await deployInputFor(env, row, config);
     let inputDigest: string;
     try {
       inputDigest = await staticInputDigest(input); // requestStaticDeploy と同じ形の入力(digest がそろう)

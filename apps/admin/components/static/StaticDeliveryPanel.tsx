@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "@/lib/client";
 import { NO_NOTICE, REFRESH_TIMEOUT, noticeOf, type BusyNotice } from "@/lib/busy-notice";
 import {
+  createLatestGate,
   parseStaticHealth,
   rebuildConfirmParagraphs,
   rebuildResultLines,
@@ -10,6 +11,7 @@ import {
   runRebuild,
   staticHealthRows,
   STATIC_HEALTH_REFRESH_EVENT,
+  type LastFetch,
   type RebuildTotal,
   type StaticHealthRow,
 } from "@/lib/static-health";
@@ -28,6 +30,13 @@ const RECHECK_MS = 10_000;
 function StateCell({ row, view }: { row: StaticHealthRow; view: StaticHealthView }) {
   const { kind, text } = row.state;
   if (kind === "text") {
+    if (row.at) {
+      return (
+        <span className="mono">
+          <LocalTime at={Date.parse(row.at)} />
+        </span>
+      );
+    }
     if (row.label === "最後に成功した時刻" && view.lastDeployedAt !== null) {
       return (
         <span className="mono">
@@ -55,9 +64,17 @@ function StateCell({ row, view }: { row: StaticHealthRow; view: StaticHealthView
  */
 export function StaticDeliveryPanel({ initial }: { initial: StaticHealthView }) {
   const [view, setView] = useState(initial);
+  /** 直前の(最新の要求の)取り直しの結果。失敗なら管理画面とつなぐための値の行を「確かめられません」にする */
+  const [lastFetch, setLastFetch] = useState<LastFetch>("ok");
+  const gate = useRef(createLatestGate());
   const [result, setResult] = useState<RebuildTotal | null>(null);
   /** 作り直しは受け付けたが、表の取り直しが 10 秒で終わらなかった(結果のカードの下に再読み込みの案内) */
   const [stale, setStale] = useState(false);
+  /**
+   * 最新の要求(gate の連番)が成功したか。成功したら再読み込みの案内も消し、その後に届いた古い要求の上限切れでは案内を出さない
+   * (件数と表だけを新しくして、案内が残るのを防ぐ)
+   */
+  const latestOk = useRef(true);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(
@@ -77,9 +94,25 @@ export function StaticDeliveryPanel({ initial }: { initial: StaticHealthView }) 
    */
   const reloadOrThrow = async (signal?: AbortSignal): Promise<void> => {
     window.dispatchEvent(new Event(STATIC_HEALTH_REFRESH_EVENT));
-    const next = parseStaticHealth(await api("GET", "/static/status", undefined, { signal }));
-    if (!next) throw new Error("static status: unexpected response");
+    // 取得を始める側で連番を取る。遅れて届いた古い要求の結果(成功も失敗も)は表示に使わない
+    const isLatest = gate.current.begin();
+    latestOk.current = false;
+    let next: StaticHealthView | null;
+    try {
+      next = parseStaticHealth(await api("GET", "/static/status", undefined, { signal }));
+    } catch (e) {
+      if (isLatest()) setLastFetch("failed");
+      throw e;
+    }
+    if (!next) {
+      if (isLatest()) setLastFetch("failed");
+      throw new Error("static status: unexpected response");
+    }
+    if (!isLatest()) return;
     setView(next);
+    setLastFetch("ok");
+    latestOk.current = true;
+    setStale(false);
   };
   /** 結果を待たない取り直し(失敗・30 秒の後と 10 秒後の取り直し)。取り直せなければ表は前のまま(次に開いたときに直る。拒否はここで握る) */
   const reload = (): void => {
@@ -91,7 +124,7 @@ export function StaticDeliveryPanel({ initial }: { initial: StaticHealthView }) 
     timer.current = setTimeout(reload, RECHECK_MS);
   };
 
-  const rows = staticHealthRows(view);
+  const rows = staticHealthRows(view, lastFetch);
   return (
     <>
       <p className={`muted ${styles.lead}`}>
@@ -131,7 +164,9 @@ export function StaticDeliveryPanel({ initial }: { initial: StaticHealthView }) 
             setStale(false);
           }}
           onResult={setResult}
-          onStale={() => setStale(true)}
+          onStale={() => {
+            if (!latestOk.current) setStale(true);
+          }}
           reload={reload}
           reloadOrThrow={reloadOrThrow}
           recheckLater={recheckLater}

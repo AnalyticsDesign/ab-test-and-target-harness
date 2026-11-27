@@ -8,7 +8,7 @@ import type {
   StaticRemoveRequest,
   StaticSiteStatus,
 } from "@wtt/core";
-import { PREVIEW_HASH, PREVIEW_SOURCE, RUNTIME_HASH, RUNTIME_SOURCE } from "@wtt/runtime/source";
+import { EDITOR_HASH, EDITOR_SOURCE, PREVIEW_HASH, PREVIEW_SOURCE, RUNTIME_HASH, RUNTIME_SOURCE } from "@wtt/runtime/source";
 import { deployAssets, STATIC_SCRIPT_NAME_RE, type CfApiConfig } from "./cf-api";
 import type { Env } from "./env";
 import { DeployQueueLogic, REBAKE_BATCH } from "./queue";
@@ -31,7 +31,7 @@ export class DeployQueue extends DurableObject<Env> {
     super(ctx, env);
     this.logic = new DeployQueueLogic({
       storage: ctx.storage,
-      runtime: { source: RUNTIME_SOURCE, hash: RUNTIME_HASH, previewSource: PREVIEW_SOURCE, previewHash: PREVIEW_HASH },
+      runtime: { source: RUNTIME_SOURCE, hash: RUNTIME_HASH, previewSource: PREVIEW_SOURCE, previewHash: PREVIEW_HASH, editorSource: EDITOR_SOURCE, editorHash: EDITOR_HASH },
       now: () => Date.now(),
       rebakeBatch: REBAKE_BATCH,
       deploy: async (input) => deployAssets(cfApiConfigOf(env), input),
@@ -50,9 +50,9 @@ export class DeployQueue extends DurableObject<Env> {
   redeploySites(req: StaticBatchDeployRequest): Promise<StaticBatchDeployResult> {
     return this.logic.redeploySites(req);
   }
-  /** 7o K9: 全サイトの世代・digest と配置の失敗の記録 */
-  instanceStatus(): Promise<StaticInstanceStatus> {
-    return this.logic.instanceStatus();
+  /** 7o K9: 全サイトの世代・digest と配置の失敗の記録。adminOrigin があれば editorTrust の件数も(opts はそのまま渡す) */
+  instanceStatus(opts?: { adminOrigin?: string }): Promise<StaticInstanceStatus> {
+    return this.logic.instanceStatus(opts);
   }
   tick(): Promise<void> {
     return this.logic.tick();

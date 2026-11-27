@@ -20,20 +20,18 @@ import {
 import { RUNTIME_HASH, RUNTIME_SOURCE } from "@wtt/runtime/source";
 import { configRecordUpdate, guardAssets, type AssetProblem } from "./asset-guard";
 import { auditStatement, type AuditDetail, type AuditStatementOpts, type UserActor } from "./audit";
-import { edgeOrigin } from "./capabilities";
 import { ASSET_GUARD_HINTS, publishOutcomeUnknown } from "./errors";
 import { headExpiryStatement } from "./publish-expiry";
 import { sqlStatement, toStatement, type Db, type VariantRow, type ChangeRow, type GoalRow, type ExperimentRow, type AudienceRow, type SiteRow, type Tables } from "./db";
 import type { Env } from "./env";
 import { orderForCompile, overlapWarnings } from "./experiment-order";
 import { newId } from "./ids";
-import { siteToSettings } from "./site-settings";
 import { RECONCILE_DEFER_MS } from "./cron/run-state";
 import { CronFrozen } from "./cron/runner";
 import { NOT_FROZEN_SQL } from "./write-freeze";
 import { assetDeliveredRefsInsert, confirmDeliveries, deliveredDefinitionInsert, deliveredDefinitionsFor, plansForDelivery, prepareDeliveredDefinitions, setDeliveredGeneration, type PreparedDelivery } from "./results/delivered";
 import { apiGuard } from "./results/guard";
-import { requestStaticDeploy, type StaticDeployOutcome, type StaticDeployState } from "./static-delivery";
+import { deployInputFor, requestStaticDeploy, type StaticDeployOutcome, type StaticDeployState } from "./static-delivery";
 
 export const RECENT_ACTIVE_MS = 5 * 60_000; // spec §9.4: 5 分以内に active だった版
 const MARK_CHUNK = 50; // kv_deleted の印を 1 文で付ける版の数の上限(D1 のバインド変数は 1 文 100 個まで)
@@ -57,6 +55,16 @@ export async function sha256Hex(s: string): Promise<string> {
 async function gzipSize(text: string): Promise<number> {
   const stream = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
   return (await new Response(stream).arrayBuffer()).byteLength;
+}
+
+/**
+ * 決定 50 の警告に使う、配信ファイルの bootstrap の gzip の大きさ。配信に送る入力と同じ所(deployInputFor)で作るので、
+ * 配る本文と同じく editorTrust を含む(作れなければ含まない)
+ */
+export async function bootstrapGzipBytes(env: Env, site: SiteRow, config: CompiledConfig): Promise<number> {
+  const input = await deployInputFor(env, site, config);
+  const editorTrust = input.editorTrust !== undefined ? { editorTrust: input.editorTrust } : {};
+  return gzipSize(bakeBootstrap(config, input.settings, RUNTIME_SOURCE, { apiBase: input.apiBase, runtimeHash: RUNTIME_HASH, ...editorTrust }));
 }
 
 /**
@@ -631,7 +639,7 @@ async function prepareReservedPublish(
   // 決定 51(設計書 §3.3): 同じ対象 URL・同じセレクタを変える組。拒否はしない(どちらが優先されるかを文に入れる)
   for (const { path, message } of overlapWarnings(input.experiments)) warnings.push({ path, message });
   // 決定 50: サイト設定を焼いたタグの gzip が、同期配信の目安を超えた場合に警告する。
-  const bootstrapBytes = await gzipSize(bakeBootstrap(config, siteToSettings(site), RUNTIME_SOURCE, { apiBase: edgeOrigin(env), runtimeHash: RUNTIME_HASH }));
+  const bootstrapBytes = await bootstrapGzipBytes(env, site, config);
   const budget = BOOTSTRAP_LIMITS.totalBytes - BOOTSTRAP_LIMITS.headerAllowance;
   if (bootstrapBytes > budget)
     warnings.push({

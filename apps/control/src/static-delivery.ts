@@ -2,6 +2,7 @@ import { sql } from "kysely";
 import { compareGeneration, SITE_REMOVED_SEQ, staticInputDigest, toRuntimeSettings, type StaticDeployResult, type StaticGeneration, type StaticSiteStatus } from "@wtt/core";
 import { edgeOrigin } from "./capabilities";
 import type { Db, SiteRow } from "./db";
+import { editorTrustFor, editorTrustResultFor, EditorTrustUnknownError, withEditorTrust } from "./editor-trust";
 import type { Env } from "./env";
 import { ApiError } from "./errors";
 import { confirmDeliveries } from "./results/delivered";
@@ -102,6 +103,27 @@ async function advanceEpoch(db: Db, row: SiteRow, g: StaticGeneration): Promise<
     .returningAll()
     .executeTakeFirst();
   return upd ?? null;
+}
+
+/**
+ * 配信ファイルの出し直しに送る入力(config・siteToSettings(行)・apiBase、使えれば editorTrust)。個別の依頼・一括の依頼(作り直し・Cron)・
+ * 自己修復と状態の GET の digest の比べ・公開の警告の大きさの計算が、すべてここで作る(同じ入力から同じ digest になる)。
+ * editorTrust が作れない(AB_ADMIN_URL が使えない・計算の失敗)なら欄ごと省く(null を入れない)
+ */
+export async function deployInputFor(env: Env, row: SiteRow, config: unknown) {
+  return withEditorTrust({ config, settings: siteToSettings(row), apiBase: edgeOrigin(env) }, await editorTrustFor(env, row.id));
+}
+
+/**
+ * 比べる道(状態の GET・Cron の inspectStaticHealth と、自己修復の reconcileStatic)の digest の入力。deployInputFor と同じ形だが、
+ * 期待の editorTrust を計算できなかったときは EditorTrustUnknownError を投げる(欄を省くと、値を焼いた配信は食い違いに、
+ * 値なしの配信は一致に化けるため)。呼び出し側はその行を確かめられないとして扱い、印を下ろさずに次の回に確かめ直す。
+ * 設定で値が無い(AB_ADMIN_URL が使えない)ときは、送る道と同じく欄を省いた入力で比べる
+ */
+export async function compareInputFor(env: Env, row: SiteRow, config: unknown) {
+  const trust = await editorTrustResultFor(env, row.id);
+  if (trust.kind === "failed") throw new EditorTrustUnknownError(row.id);
+  return withEditorTrust({ config, settings: siteToSettings(row), apiBase: edgeOrigin(env) }, trust.kind === "value" ? trust.value : null);
 }
 
 /** 公開中の版の config(D1 の公開履歴。KV と同じ本体)。無ければ null */
@@ -291,7 +313,7 @@ export async function requestStaticDeploy(env: Env, db: Db, siteId: string, opts
       version = null;
       call = env.DEPLOYER.removeSite({ protocol: 1, siteId, generation });
     } else {
-      const input = { config, settings: siteToSettings(row), apiBase: edgeOrigin(env) };
+      const input = await deployInputFor(env, row, config);
       // 送る入力の digest を 1 回だけ作る(D1 から作って検証済みの入力なので、throw は不具合。下の catch で pending にする)
       const sent = await staticInputDigest(input);
       // D9 ③(plan ③ の K14)・7o K24: 「世代 → この出し直しで焼いた版」と送る入力の digest を、依頼の前に書く(待ち切れない・失敗した依頼の世代も、
@@ -385,8 +407,18 @@ export async function reconcileStatic(env: Env, db: Db, site: SiteRow, waitUntil
     if (ahead && (await confirmAhead(db, site.id, ahead))) return mismatch;
     // 7o K8: 公開中の版はあるのに公開履歴が無い。digest を作れず、依頼し直しても何も送らないので、印を残すだけ
     if (config === null && site.active_version !== null) return stale;
-    // 7o K23: D1 の今の入力から digest を作って比べる(削除なら digest は無い)。作れない入力は確かめられないので下ろさない(外の catch)
-    const expected = config === null ? undefined : await staticInputDigest({ config, settings: siteToSettings(site), apiBase: edgeOrigin(env) });
+    // 7o K23: D1 の今の入力から digest を作って比べる(削除なら digest は無い)。作れない入力は確かめられないので下ろさない(外の catch)。
+    // 期待の editorTrust を計算できなかったときも確かめられない(食い違いにも一致にもせず、印を残して次の回に確かめ直す)
+    let compareInput: Awaited<ReturnType<typeof compareInputFor>> | null = null;
+    if (config !== null) {
+      try {
+        compareInput = await compareInputFor(env, site, config);
+      } catch (e) {
+        if (e instanceof EditorTrustUnknownError) return stale; // ログは editorTrustResultFor が出している
+        throw e;
+      }
+    }
+    const expected = compareInput === null ? undefined : await staticInputDigest(compareInput);
     const content = compareContent(st, mine, expected);
     if (content === "differs") return mismatch;
     if (content === "match") {

@@ -1,9 +1,9 @@
 import { describe, it, expect } from "vitest";
 import type { CompiledConfig, CompiledConfigV2, RuntimeSettings } from "@wtt/core";
 import { bakeBootstrap, parseCompiledConfig, parseSiteSettings, withoutLegacyNames } from "@wtt/core";
-import { parseBootPayload } from "../src/runtime";
+import { createRuntime, parseBootPayload, type RuntimeDeps } from "../src/runtime";
 import { isConversionPayloads, isExposurePayloads } from "../src/analytics";
-import { baseConfig } from "./fixtures";
+import { baseConfig, baseSettings } from "./fixtures";
 
 // 実 shape(@wtt/core)から組み立てる。ここが core の schema とズレたら検知できるようにする(review finding)
 const validConfig: CompiledConfig = {
@@ -64,6 +64,25 @@ describe("parseBootPayload (plan 3 task 2 — final implementation, no zod)", ()
     expect(parseBootPayload({ config: validConfig, settings: validSettings, apiBase: "https://edge.example" })).toEqual({ config: validConfig, settings: validSettings, apiBase: "https://edge.example" });
     expect(parseBootPayload({ config: validConfig, settings: validSettings })).toEqual({ config: validConfig, settings: validSettings });
     expect(parseBootPayload({ config: validConfig, settings: validSettings, apiBase: 1 })).toBeNull();
+  });
+
+  it("runtime_ignores_unknown_boot_fields", async () => {
+    // ビジュアルエディタの editorTrust は runtime が読まない欄。焼いた配信ファイルでも今までどおり通常起動する
+    const editorTrust = "0123456789abcdef0123456789abcdef";
+    expect(parseBootPayload({ config: validConfig, settings: validSettings, editorTrust })).toEqual({ config: validConfig, settings: validSettings });
+    document.body.innerHTML = `<h1 class="hero-title">orig</h1>`;
+    window.location.hash = "";
+    const deps: RuntimeDeps = {
+      win: window as RuntimeDeps["win"],
+      doc: document,
+      fetchFn: (() => Promise.resolve(new Response(null, { status: 204 }))) as unknown as typeof fetch,
+      scriptSrc: "https://edge.test/s/site_unit.js",
+      nonce: null,
+    };
+    const api = createRuntime(deps, { config: baseConfig, settings: baseSettings, editorTrust });
+    await new Promise((r) => setTimeout(r, 0)); // 識別子の用意(非同期)を待つ
+    expect(api.getPreviewReport()).toBeNull(); // 通常モード(NOOP でも preview でもない)
+    expect(Object.keys(api.getAssignments())).toEqual(["exp_hero"]); // 割当てまで進む = 通常起動
   });
 
   it("rejects non-object / null payloads", () => {

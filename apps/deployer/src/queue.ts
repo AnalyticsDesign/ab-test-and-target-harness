@@ -3,6 +3,7 @@ import {
   compareGeneration,
   DEPLOY_HISTORY_DAYS,
   DEPLOY_HISTORY_LIMIT,
+  editorTrustOf,
   parseCompiledConfig,
   parseSiteSettings,
   STATIC_HEADERS_FILE,
@@ -35,6 +36,10 @@ import type { DeployInput, DeployOutcome } from "./cf-api";
  * - 7o K23: 受け付けた入力の digest(`staticInputDigest`)を index の項目に、配った入力の digest を `deployed` の記録と履歴に持つ。
  *   同じ世代番号で中身が違うこと(D1 を戻して seq が同じ値に戻った)を control が見分けるため。digest の無い古い項目は、
  *   保存済みの入力(`site:<id>`)から補う
+ * - ビジュアルエディタ(段 1): プレビューと同じ build の組でエディタのファイル(`/s/editor/<hash>.js`)を配る。
+ *   依頼の editorTrust は bootstrap に焼き、受け付けた値を index、配った値を `deployed` の記録に持つ。
+ *   `instanceStatus({ adminOrigin })` はその値と期待の値(`editorTrustOf`)を比べて件数を返す。期待の値は adminOrigin ごとの表に覚え、
+ *   SHA-256 は表に無いサイトの分だけ、1 回の呼び出しで TRUST_HASH_BATCH 件まで、stateLock の外で計算する(区分は毎回、文字列と世代の比べで決める)
  */
 
 export interface QueueStorage {
@@ -46,7 +51,8 @@ export interface QueueStorage {
   deleteAlarm(): Promise<void>;
 }
 
-export type RuntimeBundle = { source: string; hash: string; previewSource: string; previewHash: string };
+/** editorSource / editorHash = ビジュアルエディタの別ファイル(プレビューと同じ build の組。プレビューは EDITOR_HASH を埋め込んでいる) */
+export type RuntimeBundle = { source: string; hash: string; previewSource: string; previewHash: string; editorSource: string; editorHash: string };
 export type QueueDeps = {
   storage: QueueStorage;
   deploy: (input: DeployInput) => Promise<DeployOutcome>;
@@ -54,6 +60,10 @@ export type QueueDeps = {
   now: () => number;
   /** 1 回の起動で焼き直す Site の数(Task 1 の関門で決めた値。判定は「計測で打ち切られない」こと。5 件で約 34 ms) */
   rebakeBatch: number;
+  /** 期待の editorTrust の計算(既定は core の editorTrustOf。テストが呼んだ回数を数え、失敗させるために差し替える) */
+  editorTrustOf?: (siteId: string, adminOrigin: string) => Promise<string>;
+  /** 1 回の instanceStatus({ adminOrigin }) で新しく計算する SHA-256 の上限(既定は TRUST_HASH_BATCH。テストが小さくする) */
+  trustHashBatch?: number;
 };
 
 /**
@@ -67,15 +77,37 @@ export const RETRY_DELAYS_MS = [30_000, 120_000, 600_000, 3_600_000] as const;
 export const SAFETY_ALARM_MS = 30_000;
 /** 焼き直しの続き */
 export const REBAKE_ALARM_MS = 1_000;
+/**
+ * 1 回の instanceStatus({ adminOrigin }) で新しく計算する期待の editorTrust(SHA-256)の上限。表がそろうまでは editorTrust を
+ * `{ state: "failed" }` で返し、計算した分は表に保存して、次の呼び出しが続きを計算する(1,000 件なら 10 回目の呼び出しでそろい、
+ * その回で件数を返す)。
+ * 根拠(Workers Free の 1 回の CPU の目安 10 ms の内側に、この呼び出しの全体を余裕をもって収める):
+ * - 実測(Cloudflare の DO、tt-C1 Task 6 Step 0): 直列の SHA-256 は 200 件で最大 3 ms なので、100 件で最大約 1.5 ms
+ * - 同じ実測で、全件の鍵の作成と照合(区分の比べと同じ程度の文字列の処理)が最大 2 ms
+ * - 合わせて約 3.5 ms で、10 ms の目安の半分より下。残りは、呼び出し全体(index・配った記録・meta・表の読み取りの 2 回分、
+ *   表の put(1,000 件で約 104 KB)、RPC の応答の直列化)で、これはまとめて測っていないので、その分の余裕として残す
+ */
+export const TRUST_HASH_BATCH = 100;
 
-type SiteInput = { config: unknown; settings: unknown; apiBase: string | null };
+/** editorTrust = 依頼の editorTrust(無い・null は焼かない。この変更の前に保存した入力には無い) */
+type SiteInput = { config: unknown; settings: unknown; apiBase: string | null; editorTrust?: string | null };
 type SiteRecord = { input: SiteInput | null };
-/** digest = 受け付けた入力の digest(7o K23。削除の項目と、この変更の前に受け付けた項目には無い。後者は読むときに補う) */
-type IndexEntry = { gen: StaticGeneration; removed: boolean; hash: string | null; size: number; runtimeHash: string | null; digest?: string };
+/**
+ * digest = 受け付けた入力の digest(7o K23。削除の項目と、この変更の前に受け付けた項目には無い。後者は読むときに補う)。
+ * editorTrust = 受け付けた入力の editorTrust(焼いた値。無ければ焼いていない)
+ */
+type IndexEntry = { gen: StaticGeneration; removed: boolean; hash: string | null; size: number; runtimeHash: string | null; digest?: string; editorTrust?: string };
 type Index = Map<string, IndexEntry>;
-type PreviewEntry = { previewHash: string; hash: string; size: number };
-/** gen = いま配られている(デプロイ済みの)この Site の世代。at = それをデプロイし終えた時刻(ms)。digest = 配った入力の digest(7o K23。古い記録には無い) */
-type DeployedSite = { gen: StaticGeneration; at: number; digest?: string };
+/**
+ * プレビューとエディタのファイルの組(同じ build)。hash / editorFile = それぞれのファイルの asset のハッシュ(`file:<hash>` のキー)。
+ * エディタの欄は、この変更の前に書いた項目には無い(その項目はプレビューのファイルだけを配り続ける)
+ */
+type PreviewEntry = { previewHash: string; hash: string; size: number; editorHash?: string; editorFile?: string; editorSize?: number };
+/**
+ * gen = いま配られている(デプロイ済みの)この Site の世代。at = それをデプロイし終えた時刻(ms)。digest = 配った入力の digest(7o K23。古い記録には無い)。
+ * editorTrust = 配った世代に焼いた editorTrust(焼いていない・この変更の前に配った記録には無い)
+ */
+type DeployedSite = { gen: StaticGeneration; at: number; digest?: string; editorTrust?: string };
 /**
  * 配った世代とデプロイし終えた時刻(ms)。新しい順、DEPLOY_HISTORY_DAYS 以内かつ最大 DEPLOY_HISTORY_LIMIT 件で、先頭が gen
  * (`siteStatus().history` の元。plan K21)。1 つの値の上限(2 MB)に当たらないよう、`deployed` のキーではなく Site ごとのキー `history:<siteId>` に置く
@@ -96,12 +128,23 @@ type DeployedStored = { key: string | null; sites: Array<[string, DeployedSite]>
  */
 type Meta = { failures: number; lastError: string | null; files: string[]; lastDeployedAt?: number; forceNext?: boolean; forceSeq?: number };
 type Baked = { hash: string; size: number; b64: string };
+/**
+ * adminOrigin ごとの「siteId → 期待の editorTrust」の表(導出できる値。消えても計算し直せる)。削除でない index のサイトだけを持つ。
+ * storage には [siteId, 値] の配列で置く(1,000 件で約 100 KB。1 つの値の上限 2 MB に収まる)
+ */
+type TrustTableStored = { adminOrigin: string; sites: Array<[string, string]> };
+type EditorTrustCounts = NonNullable<StaticInstanceStatus["editorTrust"]>;
+/** 状態の応答の元(stateLock の中で 1 回ずつ読んだ値) */
+type StatusSnapshot = { index: Index; deployed: Deployed; meta: Meta };
+/** 表に無い削除でないサイト(id の順)と、そのとき読んだ表の origin(無ければ null) */
+type TrustPlan = { seenOrigin: string | null; missing: string[]; table: Map<string, string> };
 
 const K = {
   index: "index",
   previews: "previews",
   deployed: "deployed",
   meta: "meta",
+  editorTrustTable: "editorTrustTable",
   site: (id: string) => `site:${id}`,
   history: (id: string) => `history:${id}`,
   file: (h: string) => `file:${h}`,
@@ -132,6 +175,20 @@ function digestsOf(entry: IndexEntry | undefined, site: DeployedSite | undefined
   };
 }
 
+/** 依頼・保存済みの入力の editorTrust。null・空と欠けを同じ「焼かない」にそろえる(焼き込みと digest の両方がこれを通る) */
+function editorTrustOfInput(input: SiteInput): string | undefined {
+  return typeof input.editorTrust === "string" && input.editorTrust !== "" ? input.editorTrust : undefined;
+}
+/** 依頼の欄から保存する入力を作る(editorTrust は値があるときだけ持つ) */
+function siteInputOf(d: { config: unknown; settings: unknown; apiBase: string | null; editorTrust?: string | undefined }): SiteInput {
+  return { config: d.config, settings: d.settings, apiBase: d.apiBase, ...(d.editorTrust !== undefined ? { editorTrust: d.editorTrust } : {}) };
+}
+/** staticInputDigest に渡す形(editorTrust をそろえた後の値) */
+function digestInputOf(input: SiteInput): { config: unknown; settings: unknown; apiBase: string | null; editorTrust?: string } {
+  const editorTrust = editorTrustOfInput(input);
+  return { config: input.config, settings: input.settings, apiBase: input.apiBase, ...(editorTrust !== undefined ? { editorTrust } : {}) };
+}
+
 /** force = 同じ manifest でも API を呼ぶ。useForceNext(tick だけ)= snapshot で forceNext が立っていれば force にする */
 type FlushOptions = { force?: boolean; useForceNext?: boolean };
 
@@ -145,10 +202,10 @@ export class DeployQueueLogic {
     // 形が不正なら Site ID も信用できないので accepted は null
     if (!req.success) return { state: "rejected", accepted: null, deployed: null, deployedAt: null, error: "invalid_request" };
     const { siteId, generation } = req.data;
-    const input: SiteInput = { config: req.data.config, settings: req.data.settings, apiBase: req.data.apiBase };
+    const input = siteInputOf(req.data);
     const baked = await this.bake(siteId, input); // CPU の重い部分はロックの外
     if (!baked) return { state: "rejected", accepted: (await this.index()).get(siteId)?.gen ?? null, ...(await this.deployedOf(siteId)), error: "invalid_payload" };
-    const digest = await staticInputDigest(input); // bake が通った入力なので parse できる
+    const digest = await staticInputDigest(digestInputOf(input)); // bake が通った入力なので parse できる
     const accepted = await this.stateLock.run(() => this.accept(siteId, generation, input, baked, digest));
     if (accepted) await this.arm(this.deps.now() + SAFETY_ALARM_MS);
     if (await this.runtimeOutdated()) await this.arm(this.deps.now() + REBAKE_ALARM_MS);
@@ -171,14 +228,14 @@ export class DeployQueueLogic {
         prepared.push({ siteId: s.siteId, gen: s.generation, ok: true, input: null, baked: null });
         continue;
       }
-      const input: SiteInput = { config: s.config, settings: s.settings, apiBase: s.apiBase };
+      const input = siteInputOf(s);
       const baked = await this.bake(s.siteId, input); // CPU の重い部分はロックの外
       if (!baked) {
         console.error("static batch site rejected", s.siteId); // 7o K15。config・settings は出さない
         prepared.push({ siteId: s.siteId, gen: s.generation, ok: false, input: null, baked: null });
         continue;
       }
-      prepared.push({ siteId: s.siteId, gen: s.generation, ok: true, input, baked, digest: await staticInputDigest(input) });
+      prepared.push({ siteId: s.siteId, gen: s.generation, ok: true, input, baked, digest: await staticInputDigest(digestInputOf(input)) });
     }
     const { anyAccepted, sites } = await this.stateLock.run(async () => {
       let anyAccepted = false;
@@ -226,23 +283,46 @@ export class DeployQueueLogic {
 
   /**
    * 7o K9: index の全サイト(削除の墓標を含む)の世代と digest、配置の失敗の記録。index・deployed・meta を stateLock の中で 1 回ずつ読む
-   * (digest の無い古い項目があるあいだは、その数だけ `site:<id>` を読んで補い、index に書き戻す)
+   * (digest の無い古い項目があるあいだは、その数だけ `site:<id>` を読んで補い、index に書き戻す)。
+   * forcePending = 強制の配置(forceNext)の待ちがある(全サイトの世代を配り終えていても、強制の作り直しはまだ済んでいない)。
+   * adminOrigin を渡すと editorTrust の件数を足す(集計だけが失敗したら `{ state: "failed" }` にして、ほかの欄は返す)。
+   * 期待の値の表がそろっていれば、stateLock の 1 回の中で数えて返す(SHA-256 も put も無い。ふだんの呼び出し)。
+   * 表に無いサイトがあれば: (1) stateLock の中で足りないサイトを決め (2) ロックの外で TRUST_HASH_BATCH 件まで SHA-256 を計算し
+   * (受け付け・tick・flush を待たせない) (3) もう一度 stateLock の中で読み直し、表の origin がまだ合うときだけ、削除でないサイトの分を
+   * 表に書き足す(put は 1 回)。応答の欄はすべて (3) で読んだ状態から作る。表がそろわなければ `{ state: "failed" }`(ほかの欄は返す)
    */
-  async instanceStatus(): Promise<StaticInstanceStatus> {
-    return this.stateLock.run(async () => {
-      const index = await this.indexWithDigests();
-      const deployed = await this.deployed();
-      const meta = await this.meta();
-      return {
-        sites: [...index].map(([siteId, e]) => {
-          const site = deployed.sites.get(siteId);
-          return { siteId, accepted: e.gen, deployed: site?.gen ?? null, removed: e.removed, ...digestsOf(e, site) };
-        }),
-        failures: meta.failures,
-        lastError: meta.lastError,
-        lastDeployedAt: meta.lastDeployedAt !== undefined ? new Date(meta.lastDeployedAt).toISOString() : null,
-      };
+  async instanceStatus(opts?: { adminOrigin?: string }): Promise<StaticInstanceStatus> {
+    const adminOrigin = typeof opts?.adminOrigin === "string" ? opts.adminOrigin : undefined;
+    if (adminOrigin === undefined) return this.stateLock.run(async () => this.statusOf(await this.statusSnapshot(), undefined));
+    const first = await this.stateLock.run(async (): Promise<{ done: StaticInstanceStatus } | { plan: TrustPlan }> => {
+      const snap = await this.statusSnapshot();
+      let plan: TrustPlan;
+      try {
+        plan = await this.trustPlan(adminOrigin, snap.index);
+      } catch (e) {
+        console.error("static editor trust count failed", errorText(e)); // サイトの値・入力は出さない
+        return { done: this.statusOf(snap, { state: "failed" }) };
+      }
+      // 表がそろっている(足りないサイトが無い): 消えたサイトの掃除だけをして、このまま数える
+      // 同じロックの中なので、読んだ表をそのまま使う(表を読み直さない。ふだんの呼び出しの表の読み取りは 1 回)
+      if (plan.missing.length === 0) return { done: await this.settleTrust(adminOrigin, snap, plan.seenOrigin, new Map(), false, { origin: plan.seenOrigin, table: plan.table }) };
+      return { plan };
     });
+    if ("done" in first) return first.done;
+    // ロックの外: 足りないサイトの分を上限まで計算する。失敗したら、それまでに計算した分だけを保存する
+    const trustOf = this.deps.editorTrustOf ?? editorTrustOf;
+    const computed = new Map<string, string>();
+    let failed = false;
+    for (const siteId of first.plan.missing.slice(0, this.deps.trustHashBatch ?? TRUST_HASH_BATCH)) {
+      try {
+        computed.set(siteId, await trustOf(siteId, adminOrigin));
+      } catch (e) {
+        console.error("static editor trust count failed", errorText(e)); // サイトの値・入力は出さない
+        failed = true;
+        break;
+      }
+    }
+    return this.stateLock.run(async () => this.settleTrust(adminOrigin, await this.statusSnapshot(), first.plan.seenOrigin, computed, failed));
   }
 
   /** alarm と毎時の Cron。プレビューの更新 → 焼き直し(バッチ)→ 残りがあれば続きの alarm、無ければデプロイ */
@@ -266,7 +346,8 @@ export class DeployQueueLogic {
     const settings = parseSiteSettings(input.settings);
     if (!config || !settings || config.siteId !== siteId || settings.siteId !== siteId) return null;
     const rt = this.deps.runtime;
-    const { b64, size } = toBase64(bakeBootstrap(config, settings, rt.source, { apiBase: input.apiBase, runtimeHash: rt.hash }));
+    const editorTrust = editorTrustOfInput(input); // 保存済みの入力からの焼き直しも同じ所を通る(欄が無ければ焼かない)
+    const { b64, size } = toBase64(bakeBootstrap(config, settings, rt.source, { apiBase: input.apiBase, runtimeHash: rt.hash, ...(editorTrust !== undefined ? { editorTrust } : {}) }));
     return { hash: await assetHash(b64, "js"), size, b64 };
   }
 
@@ -281,9 +362,11 @@ export class DeployQueueLogic {
     if (cur && compareGeneration(gen, cur.gen) <= 0) return false;
     if (baked) await this.putFile(baked);
     await this.deps.storage.put<SiteRecord>(K.site(siteId), { input });
+    const editorTrust = input ? editorTrustOfInput(input) : undefined;
     index.set(siteId, {
       gen, removed: input === null, hash: baked?.hash ?? null, size: baked?.size ?? 0, runtimeHash: baked ? this.deps.runtime.hash : null,
       ...(digest !== undefined ? { digest } : {}),
+      ...(editorTrust !== undefined ? { editorTrust } : {}),
     });
     await this.saveIndex(index);
     return true;
@@ -341,8 +424,8 @@ export class DeployQueueLogic {
             sites.set(id, prev);
             continue;
           }
-          // 配った入力の digest を写す(snapshot の index は古い項目も補ってある。7o K23・K24)
-          sites.set(id, { gen: e.gen, at, ...(e.digest !== undefined ? { digest: e.digest } : {}) });
+          // 配った入力の digest と editorTrust を写す(snapshot の index は古い項目も digest を補ってある。7o K23・K24)
+          sites.set(id, { gen: e.gen, at, ...(e.digest !== undefined ? { digest: e.digest } : {}), ...(e.editorTrust !== undefined ? { editorTrust: e.editorTrust } : {}) });
           await this.appendHistory(id, e.gen, at, e.digest);
         }
         await this.saveDeployed({ key, sites });
@@ -447,16 +530,135 @@ export class DeployQueueLogic {
     return Math.max(0, stale.length - this.deps.rebakeBatch);
   }
 
-  /** stateLock の中で呼ぶ。プレビューのファイルを今の版 + 1 つ前の版にそろえる(plan K8) */
+  /**
+   * stateLock の中で呼ぶ。プレビューとエディタのファイルの組を今の版 + 1 つ前の版にそろえる(plan K8)。
+   * 同じプレビューの版の旧形式の項目(エディタの欄が無い)は、エディタの欄を足した今の項目に置き換える
+   */
   private async ensurePreviews(): Promise<void> {
     const previews = await this.previews();
     const rt = this.deps.runtime;
-    if (previews[0]?.previewHash === rt.previewHash) return;
-    const { b64, size } = toBase64(rt.previewSource);
-    const hash = await assetHash(b64, "js");
-    await this.putFile({ hash, size, b64 });
-    const next = [{ previewHash: rt.previewHash, hash, size }, ...previews.filter((p) => p.previewHash !== rt.previewHash)].slice(0, 2);
+    const cur = previews[0];
+    if (cur && cur.previewHash === rt.previewHash && editorOf(cur)?.editorHash === rt.editorHash) return;
+    const preview = await this.fileOf(rt.previewSource);
+    const editor = await this.fileOf(rt.editorSource);
+    await this.putFile(preview);
+    await this.putFile(editor);
+    const head: PreviewEntry = { previewHash: rt.previewHash, hash: preview.hash, size: preview.size, editorHash: rt.editorHash, editorFile: editor.hash, editorSize: editor.size };
+    const next = [head, ...previews.filter((p) => p.previewHash !== rt.previewHash)].slice(0, 2);
     await this.deps.storage.put(K.previews, next);
+  }
+
+  private async fileOf(source: string): Promise<Baked> {
+    const { b64, size } = toBase64(source);
+    return { hash: await assetHash(b64, "js"), size, b64 };
+  }
+
+  /** stateLock の中で呼ぶ。状態の応答の元(index・配った記録・meta を 1 回ずつ読む) */
+  private async statusSnapshot(): Promise<StatusSnapshot> {
+    return { index: await this.indexWithDigests(), deployed: await this.deployed(), meta: await this.meta() };
+  }
+
+  /** 状態の応答。editorTrust を渡したときだけ欄を足す */
+  private statusOf(snap: StatusSnapshot, editorTrust: EditorTrustCounts | undefined): StaticInstanceStatus {
+    const { index, deployed, meta } = snap;
+    return {
+      sites: [...index].map(([siteId, e]) => {
+        const site = deployed.sites.get(siteId);
+        return { siteId, accepted: e.gen, deployed: site?.gen ?? null, removed: e.removed, ...digestsOf(e, site) };
+      }),
+      failures: meta.failures,
+      lastError: meta.lastError,
+      lastDeployedAt: meta.lastDeployedAt !== undefined ? new Date(meta.lastDeployedAt).toISOString() : null,
+      forcePending: meta.forceNext === true,
+      ...(editorTrust !== undefined ? { editorTrust } : {}),
+    };
+  }
+
+  /**
+   * stateLock の中で呼ぶ。保存してある表を読む。origin = 保存してある表の adminOrigin(無い・形の違う値は null)。
+   * table = adminOrigin の表(別の origin の表・形の違う値(壊れた記録)は空。導出できる値なので作り直せる)
+   */
+  private async readTrustTable(adminOrigin: string): Promise<{ origin: string | null; table: Map<string, string> }> {
+    const stored = await this.deps.storage.get<TrustTableStored>(K.editorTrustTable);
+    const valid = stored !== undefined && typeof stored.adminOrigin === "string" && Array.isArray(stored.sites);
+    const origin = valid ? stored.adminOrigin : null;
+    return { origin, table: new Map<string, string>(valid && origin === adminOrigin ? stored.sites : []) };
+  }
+
+  /** stateLock の中で呼ぶ。表に無い削除でないサイト(id の順)と、読んだ表の origin */
+  private async trustPlan(adminOrigin: string, index: Index): Promise<TrustPlan> {
+    const { origin, table } = await this.readTrustTable(adminOrigin);
+    const missing = [...index].filter(([id, e]) => !e.removed && !table.has(id)).map(([id]) => id).sort();
+    return { seenOrigin: origin, missing, table };
+  }
+
+  /**
+   * stateLock の中で呼ぶ。表を読み直し、ロックの外で計算した値(computed)を書き足して、表がそろっていれば数える。
+   * - 表の origin が adminOrigin なら、その表に足す。違うときは、最初に読んだ origin(seenOrigin)のままなら adminOrigin の表を
+   *   新しく作る(origin の変更)。その間に別の origin の表に変わっていたら書かない(その呼び出しの表を壊さない)
+   * - 表に入れるのは、読み直した index で削除でないサイトだけ(消えたサイト・墓標になったサイトは外す)
+   * - put は中身が変わったときだけ 1 回。computeFailed(計算の失敗)・表がそろわない・読み書きの失敗は `{ state: "failed" }`
+   * - read = 同じロックの中で既に読んだ表(足りないサイトが無いふだんの呼び出し)。あれば読み直さない
+   */
+  private async settleTrust(
+    adminOrigin: string,
+    snap: StatusSnapshot,
+    seenOrigin: string | null,
+    computed: Map<string, string>,
+    computeFailed: boolean,
+    read?: { origin: string | null; table: Map<string, string> },
+  ): Promise<StaticInstanceStatus> {
+    try {
+      const cur = read ?? (await this.readTrustTable(adminOrigin));
+      const sameTable = cur.origin === adminOrigin;
+      if (!sameTable && cur.origin !== seenOrigin) return this.statusOf(snap, { state: "failed" }); // 計算の間に別の origin の表に変わった
+      const table = new Map<string, string>();
+      let added = false;
+      let complete = true;
+      for (const [siteId, e] of snap.index) {
+        if (e.removed) continue;
+        const v = cur.table.get(siteId) ?? computed.get(siteId);
+        if (v === undefined) {
+          complete = false;
+          continue;
+        }
+        if (!cur.table.has(siteId)) added = true;
+        table.set(siteId, v);
+      }
+      // 書くのは、同じ origin の表に値を足した・消えたサイトを外したとき。origin を変えた直後の表は、値が 1 つでもあれば書く
+      const changed = sameTable ? added || table.size !== cur.table.size : table.size > 0;
+      if (changed) await this.deps.storage.put<TrustTableStored>(K.editorTrustTable, { adminOrigin, sites: [...table] });
+      // 表を作っている途中(そろわない)は失敗ではないのでログを出さない。計算の失敗のログは計算した所で出している
+      if (computeFailed || !complete) return this.statusOf(snap, { state: "failed" });
+      return this.statusOf(snap, this.classifyTrust(adminOrigin, snap, table));
+    } catch (e) {
+      console.error("static editor trust count failed", errorText(e)); // サイトの値・入力は出さない
+      return this.statusOf(snap, { state: "failed" });
+    }
+  }
+
+  /**
+   * 削除でない各サイトを、配った値・受け付けた値と期待の値(表の値 = editorTrustOf(siteId, adminOrigin))の比べで
+   * 1 つの区分にだけ入れる(上から順に match → pending → missing → stale)。削除の途中(墓標を受け付けたが、配った世代が墓標より古い)は
+   * 4 区分に入れず removing に数える。table は削除でない全サイトの値を持つ(settleTrust がそろったことを確かめてから呼ぶ)。
+   * 区分は表に覚えず毎回決める(SHA-256 を使わない)
+   */
+  private classifyTrust(adminOrigin: string, snap: StatusSnapshot, table: Map<string, string>): EditorTrustCounts {
+    let match = 0, pending = 0, missing = 0, stale = 0, removing = 0;
+    for (const [siteId, e] of snap.index) {
+      const site = snap.deployed.sites.get(siteId);
+      if (e.removed) {
+        // 削除の途中: 墓標を受け付けたが、墓標の世代をまだ配っていない(前の世代のファイルが配られている)
+        if (site && compareGeneration(site.gen, e.gen) < 0) removing++;
+        continue;
+      }
+      const expected = table.get(siteId)!;
+      if (site?.editorTrust === expected) match++;
+      else if (e.editorTrust === expected && (!site || compareGeneration(site.gen, e.gen) < 0)) pending++;
+      else if (site?.editorTrust === undefined) missing++;
+      else stale++;
+    }
+    return { state: "ok", adminOrigin, match, stale, missing, pending, removing, computedAt: new Date(this.deps.now()).toISOString() };
   }
 
   /**
@@ -479,7 +681,11 @@ export class DeployQueueLogic {
   private async gcFiles(): Promise<void> {
     const used = new Set<string>();
     for (const e of (await this.index()).values()) if (e.hash) used.add(e.hash);
-    for (const p of await this.previews()) used.add(p.hash);
+    for (const p of await this.previews()) {
+      used.add(p.hash);
+      const editor = editorOf(p);
+      if (editor) used.add(editor.file); // エディタの欄がある項目だけ(旧形式の項目はプレビューのファイルだけ)
+    }
     const meta = await this.meta();
     const keep = meta.files.filter((h) => used.has(h));
     for (const h of meta.files) if (!used.has(h)) await this.deps.storage.delete(K.file(h));
@@ -533,10 +739,19 @@ export class DeployQueueLogic {
   }
 }
 
-/** 削除されていない Site のファイルと、プレビューのファイル */
+/** プレビューの項目のエディタのファイル。欄がそろっていない項目(この変更の前の旧形式)は null */
+function editorOf(p: PreviewEntry): { editorHash: string; file: string; size: number } | null {
+  return p.editorHash !== undefined && p.editorFile !== undefined && p.editorSize !== undefined ? { editorHash: p.editorHash, file: p.editorFile, size: p.editorSize } : null;
+}
+
+/** 削除されていない Site のファイルと、プレビューのファイルと、エディタのファイル(エディタの欄がある項目だけ) */
 export function buildManifest(index: Index, previews: PreviewEntry[]): Manifest {
   const m: Manifest = {};
   for (const [siteId, e] of index) if (!e.removed && e.hash) m[staticPaths.site(siteId)] = { hash: e.hash, size: e.size };
-  for (const p of previews) m[staticPaths.preview(p.previewHash)] = { hash: p.hash, size: p.size };
+  for (const p of previews) {
+    m[staticPaths.preview(p.previewHash)] = { hash: p.hash, size: p.size };
+    const editor = editorOf(p);
+    if (editor) m[staticPaths.editor(editor.editorHash)] = { hash: editor.file, size: editor.size };
+  }
   return m;
 }

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { bootPayload } from "./bake";
 import { parseCompiledConfig } from "./config-read";
+import { EDITOR_TRUST_RE } from "./editor-trust";
 import { isExactOrigin, parseSiteSettings, SITE_ID_RE } from "./settings";
 
 /**
@@ -12,6 +13,7 @@ import { isExactOrigin, parseSiteSettings, SITE_ID_RE } from "./settings";
 export const staticPaths = {
   site: (siteId: string) => `/s/${siteId}.js`,
   preview: (previewHash: string) => `/s/preview/${previewHash}.js`,
+  editor: (editorHash: string) => `/s/editor/${editorHash}.js`,
 } as const;
 
 /** `_headers`。今の edge の bootstrap と同じ 3 つ。プレビューも同じ 60 秒(plan K9: 規則を 1 つにして同じヘッダの連結を避ける) */
@@ -47,6 +49,8 @@ export const StaticDeployRequestSchema = z.strictObject({
   config: z.unknown(),
   settings: z.unknown(),
   apiBase: z.string().refine(isExactOrigin).nullable(),
+  /** ビジュアルエディタの信頼の値(`editorTrustOf`)。boot payload に焼く。省略なら焼かない */
+  editorTrust: z.string().regex(EDITOR_TRUST_RE).optional(),
   /** true なら前回と同じ manifest でも API を呼ぶ(管理画面の「配信ファイルを作り直す」。実物が記録とずれたときの直し) */
   force: z.boolean().optional(),
 });
@@ -162,6 +166,19 @@ export type StaticInstanceStatus = {
   failures: number;
   lastError: string | null;
   lastDeployedAt: string | null;
+  /**
+   * 強制の配置(「配信ファイルを作り直す」の force)の待ちがある。全サイトの世代を配り終えていても、これが true なら強制の配置はまだ済んでいない
+   * (強制の作り直しを受け付けた後に、別のサイトの配置で世代だけが進むことがある)。adminOrigin の有無に関わらず返す。欄が無い = 旧 deployer
+   */
+  forcePending?: boolean;
+  /**
+   * 焼き込んだ editorTrust の集計(`instanceStatus({ adminOrigin })` で adminOrigin を渡したときだけ)。
+   * 欄が無い = 旧 deployer、または control が adminOrigin を渡さなかった。
+   * state "failed" = 新しい deployer で、まだ数えられていない(期待の値の表を作っている途中か、集計だけが失敗した。状態のほかの欄は返す)
+   */
+  editorTrust?:
+    | { state: "ok"; adminOrigin: string; match: number; stale: number; missing: number; pending: number; removing: number; computedAt: string }
+    | { state: "failed" };
 };
 
 /**
@@ -171,12 +188,17 @@ export type StaticInstanceStatus = {
  * キーを辞書順に並べた JSON の SHA-256(小文字 hex)。parse できない入力は例外にする(中身の無い digest を作らない)。
  * 依頼の記録・DO の index・履歴・control の判定が同じ値を作るための共通の関数で、runtime は import しない
  */
-export async function staticInputDigest(input: { config: unknown; settings: unknown; apiBase: string | null }): Promise<string> {
+export async function staticInputDigest(input: {
+  config: unknown;
+  settings: unknown;
+  apiBase: string | null;
+  editorTrust?: string | null;
+}): Promise<string> {
   const config = parseCompiledConfig(input.config);
   const settings = parseSiteSettings(input.settings);
   if (!config) throw new Error("staticInputDigest: invalid compiled config");
   if (!settings) throw new Error("staticInputDigest: invalid site settings");
-  const bytes = new TextEncoder().encode(canonicalJson(bootPayload(config, settings, input.apiBase)));
+  const bytes = new TextEncoder().encode(canonicalJson(bootPayload(config, settings, input.apiBase, input.editorTrust)));
   return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
@@ -197,5 +219,5 @@ export interface StaticDeployer {
   /** 5 サイトまでのまとめた出し直し・削除の受け付け(配置は待たない。7o K10) */
   redeploySites(req: StaticBatchDeployRequest): Promise<StaticBatchDeployResult>;
   /** デプロイ専用の Worker が持つ全サイトの状態と配置の失敗の記録(読み取りだけ。7o K9) */
-  instanceStatus(): Promise<StaticInstanceStatus>;
+  instanceStatus(opts?: { adminOrigin?: string }): Promise<StaticInstanceStatus>;
 }

@@ -20,6 +20,19 @@ describe("bootPayload", () => {
   });
 });
 
+describe("editorTrust", () => {
+  const settings = parseSiteSettings({ settingsVersion: 1, siteId: "site_b" })!;
+  const trust = "1ad6181611d8dd51803b90989a3ac1f0";
+  it("bootPayload は editorTrust を apiBase の次に入れる(値があるときだけ)", () => {
+    expect(Object.keys(bootPayload(cfg, settings, "https://edge.example", trust))).toEqual(["config", "settings", "apiBase", "editorTrust"]);
+    for (const none of [undefined, null, ""] as const) expect("editorTrust" in bootPayload(cfg, settings, null, none)).toBe(false);
+  });
+  it("bakeBootstrap は opts.editorTrust を __WTT_BOOT__ に入れ、渡さなければ入れない", () => {
+    expect(bakeBootstrap(cfg, settings, "/*R*/", { editorTrust: trust })).toContain(`"editorTrust":"${trust}"`);
+    expect(bakeBootstrap(cfg, settings, "/*R*/")).not.toContain("editorTrust");
+  });
+});
+
 describe("bakeBootstrap", () => {
   it("bake_embeds_config_and_runtime_settings_before_runtime_source", () => {
     const settings = parseSiteSettings({ settingsVersion: 1, siteId: "site_b", hosts: ["a.example"], allowedOrigins: ["https://a.example"] })!;

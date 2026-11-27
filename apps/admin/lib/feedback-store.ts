@@ -48,8 +48,12 @@ export type FeedbackSnapshot = {
   prompt: LeavePrompt | null;
 };
 
-/** 範囲が登録に載せる、未保存とは別の離れる前の確認の種類。uploading = 画像のアップロードの待ち行列が動いている(B68) */
-export type LeavePrompt = "issuedKey" | "uploading";
+/**
+ * 範囲が登録に載せる、未保存とは別の離れる前の確認の種類。uploading = 画像のアップロードの待ち行列が動いている(B68)、
+ * editorWindow = 「要素を選ぶ」のページの窓を開いている(窓が閉じるまで。ビジュアルエディタの spec 5.3 の 10)。
+ * editorWindow だけは未保存より後に回す(未保存の文言のほうが失うものを正しく伝えるため)
+ */
+export type LeavePrompt = "issuedKey" | "uploading" | "editorWindow";
 /** 範囲の登録の 1 件 */
 export type GuardState = { dirty: boolean; busy: boolean; prompt?: LeavePrompt };
 
@@ -88,7 +92,8 @@ function publish(): void {
   for (const g of guards.values()) {
     dirty ||= g.dirty;
     busy ||= g.busy;
-    prompt ??= g.prompt ?? null;
+    // issuedKey・uploading は editorWindow より先(どちらの範囲が先に登録されても同じ結果にする)
+    if (g.prompt && (prompt === null || (prompt === "editorWindow" && g.prompt !== "editorWindow"))) prompt = g.prompt;
   }
   if (nav === snapshot.nav && dirty === snapshot.dirty && busy === snapshot.busy && prompt === snapshot.prompt) return;
   snapshot = { nav, dirty, busy, prompt };
@@ -286,14 +291,15 @@ export function setGuard(scopeId: string, state: GuardState | null): void {
 }
 
 /**
- * 離れる前にどの確認を出すか(null = 確認しない)。保存の途中 > 未保存とは別の種類(prompt) > 未保存(B173 第 2 段)。
- * 保存の途中を先にするのは、書き込みの結果をこの画面で確かめられなくなることを先に知らせるため
+ * 離れる前にどの確認を出すか(null = 確認しない)。保存の途中 > issuedKey・uploading > 未保存 > editorWindow(B173 第 2 段・ビジュアルエディタ)。
+ * 保存の途中を先にするのは、書き込みの結果をこの画面で確かめられなくなることを先に知らせるため。
+ * editorWindow(ページの窓を開いている)は未保存が無いときだけ出す
  */
 export function leavePromptKind(s: FeedbackSnapshot): "saving" | LeavePrompt | "unsaved" | null {
   if (s.busy) return "saving";
-  if (s.prompt) return s.prompt;
+  if (s.prompt && s.prompt !== "editorWindow") return s.prompt;
   if (s.dirty) return "unsaved";
-  return null;
+  return s.prompt;
 }
 
 // ---- 選ぶ関数(useFeedbackSelector に渡す。基本の値を返すので、関わりの無い更新では描き直さない) ----

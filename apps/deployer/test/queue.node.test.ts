@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
-import { DEPLOY_HISTORY_DAYS, DEPLOY_HISTORY_LIMIT, parseCompiledConfig, SITE_REMOVED_SEQ, staticInputDigest, staticPaths, type CompiledConfig, type CompiledConfigV2 } from "@wtt/core";
+import { DEPLOY_HISTORY_DAYS, DEPLOY_HISTORY_LIMIT, editorTrustOf, parseCompiledConfig, SITE_REMOVED_SEQ, staticInputDigest, staticPaths, type CompiledConfig, type CompiledConfigV2 } from "@wtt/core";
 import { COMPILED_V2 } from "../../../packages/core/test/fixtures/compiled-v2";
 import type { DeployInput } from "../src/cf-api";
-import { DeployQueueLogic, REBAKE_ALARM_MS, RETRY_DELAYS_MS, SAFETY_ALARM_MS, type QueueStorage, type RuntimeBundle } from "../src/queue";
+import { DeployQueueLogic, REBAKE_ALARM_MS, RETRY_DELAYS_MS, SAFETY_ALARM_MS, TRUST_HASH_BATCH, type QueueStorage, type RuntimeBundle } from "../src/queue";
 
 /** DO の storage の代わり(KV の API と alarm だけ) */
 class MemStorage implements QueueStorage {
@@ -32,8 +32,8 @@ const el = (siteId: string, epoch: number, seq: number, version = seq) => {
 };
 /** req(siteId, …, version) で送った入力の digest(7o K23) */
 const dig = (siteId: string, version: number) => staticInputDigest({ config: cfgOf(siteId, version), settings: settingsOf(siteId), apiBase: "https://edge.example" });
-const RT: RuntimeBundle = { source: "/*RT1*/", hash: "rt1", previewSource: "/*PV1*/", previewHash: "pv1" };
-const RT2: RuntimeBundle = { source: "/*RT2*/", hash: "rt2", previewSource: "/*PV2*/", previewHash: "pv2" };
+const RT: RuntimeBundle = { source: "/*RT1*/", hash: "rt1", previewSource: "/*PV1*/", previewHash: "pv1", editorSource: "/*ED1*/", editorHash: "ed1" };
+const RT2: RuntimeBundle = { source: "/*RT2*/", hash: "rt2", previewSource: "/*PV2*/", previewHash: "pv2", editorSource: "/*ED2*/", editorHash: "ed2" };
 
 let storage: MemStorage;
 let deploys: DeployInput[];
@@ -43,9 +43,39 @@ let now: number;
 let gate: Promise<void> | null;
 let deployStarted: (() => void) | null;
 let errSpy: MockInstance<typeof console.error>;
-function makeQueue(runtime = RT, rebakeBatch = 2) {
+/** editorTrust の計算(SHA-256)を呼んだ回数(siteId@adminOrigin)。trustFail が立っていれば失敗させる */
+let trustCalls: string[];
+let trustFail: boolean;
+/** n 回目(1 始まり)の計算だけを失敗させる(0 = 使わない。trustCalls の通し番号で数える) */
+let trustFailAt: number;
+/**
+ * 計算を止めておく(origin の計算だけ、release が呼ばれるまで返らない)。started は止めた計算に入ったときに解ける。
+ * ロックの外で計算していることを確かめるため
+ */
+let trustGate: { origin: string; started: Promise<void>; release: () => void; onStart: () => void; wait: Promise<void> } | null;
+function gateTrust(origin: string) {
+  let onStart!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((r) => (onStart = r));
+  const wait = new Promise<void>((r) => (release = r));
+  trustGate = { origin, started, release, onStart, wait };
+  return trustGate;
+}
+const countingTrust = async (siteId: string, adminOrigin: string) => {
+  trustCalls.push(`${siteId}@${adminOrigin}`);
+  if (trustFail || (trustFailAt > 0 && trustCalls.length === trustFailAt)) throw new Error("trust failed");
+  const g = trustGate;
+  if (g && g.origin === adminOrigin) {
+    g.onStart();
+    await g.wait;
+  }
+  return editorTrustOf(siteId, adminOrigin);
+};
+/** trustHashBatch = 1 回の instanceStatus({ adminOrigin }) で計算する SHA-256 の上限(省けば既定の TRUST_HASH_BATCH) */
+function makeQueue(runtime = RT, rebakeBatch = 2, trustHashBatch?: number) {
   return new DeployQueueLogic({
-    storage, runtime, rebakeBatch, now: () => now,
+    storage, runtime, rebakeBatch, now: () => now, editorTrustOf: countingTrust,
+    ...(trustHashBatch !== undefined ? { trustHashBatch } : {}),
     deploy: async (input) => {
       deployStarted?.();
       if (gate) await gate;
@@ -76,7 +106,7 @@ function stripDigests(): void {
 }
 
 beforeEach(() => {
-  storage = new MemStorage(); deploys = []; failNext = 0; now = 1_000_000; gate = null; deployStarted = null;
+  storage = new MemStorage(); deploys = []; failNext = 0; now = 1_000_000; gate = null; deployStarted = null; trustCalls = []; trustFail = false; trustFailAt = 0; trustGate = null;
   errSpy = vi.spyOn(console, "error").mockImplementation(() => {}); // 配置の失敗のログ(K15)をテストの出力に出さない
 });
 afterEach(() => vi.restoreAllMocks());
@@ -87,7 +117,7 @@ describe("DeployQueueLogic", () => {
     const r = await q.redeploySite(req("site_a", 10, 1));
     const d = await dig("site_a", 1);
     expect(r).toEqual({ state: "deployed", accepted: { epoch: 10, seq: 1 }, deployed: { epoch: 10, seq: 1 }, deployedAt: new Date(now).toISOString(), acceptedDigest: d, deployedDigest: d });
-    expect(Object.keys(deploys[0]!.manifest).sort()).toEqual([staticPaths.preview("pv1"), staticPaths.site("site_a")].sort());
+    expect(Object.keys(deploys[0]!.manifest).sort()).toEqual([staticPaths.preview("pv1"), staticPaths.editor("ed1"), staticPaths.site("site_a")].sort());
     const text = (await servedText("site_a"))!;
     expect(text.startsWith("/* AB Test and Target Harness bootstrap (site site_a, config v1, runtime rt1) */")).toBe(true);
     expect(text).toContain('"apiBase":"https://edge.example"');
@@ -271,12 +301,18 @@ describe("DeployQueueLogic", () => {
   it("previews_keep_current_and_previous", async () => {
     await makeQueue(RT).redeploySite(req("site_a", 10, 1));
     await makeQueue(RT2, 10).tick();
-    const RT3: RuntimeBundle = { source: "/*RT3*/", hash: "rt3", previewSource: "/*PV3*/", previewHash: "pv3" };
+    const RT3: RuntimeBundle = { source: "/*RT3*/", hash: "rt3", previewSource: "/*PV3*/", previewHash: "pv3", editorSource: "/*ED3*/", editorHash: "ed3" };
     await makeQueue(RT3, 10).tick();
     const paths = Object.keys(deploys.at(-1)!.manifest);
     expect(paths).toContain(staticPaths.preview("pv3"));
     expect(paths).toContain(staticPaths.preview("pv2"));
     expect(paths).not.toContain(staticPaths.preview("pv1"));
+    // エディタのファイルもプレビューと同じ組で新しい 2 組を残す
+    expect(paths).toContain(staticPaths.editor("ed3"));
+    expect(paths).toContain(staticPaths.editor("ed2"));
+    expect(paths).not.toContain(staticPaths.editor("ed1"));
+    const last = deploys.at(-1)!;
+    expect(Buffer.from(await last.contentOf(last.manifest[staticPaths.editor("ed3")]!.hash), "base64").toString("utf8")).toBe("/*ED3*/");
   });
 
   it("依頼の時に runtime の変化に気づいたら、焼き直しの alarm を 1 秒後に置く", async () => {
@@ -292,7 +328,7 @@ describe("DeployQueueLogic", () => {
     await q.redeploySite(req("site_a", 10, 1, 1));
     await q.redeploySite(req("site_a", 10, 2, 2));
     const fileKeys = [...storage.data.keys()].filter((k) => k.startsWith("file:"));
-    expect(fileKeys).toHaveLength(2); // site_a の今のファイル + プレビュー
+    expect(fileKeys).toHaveLength(3); // site_a の今のファイル + プレビュー + エディタ
   });
 
   it("config の版 1 は焼かない(版 1 の読み取りは backlog B52 で削除。edge と同じく未知の版)", async () => {
@@ -423,6 +459,7 @@ describe("DeployQueueLogic", () => {
       failures: 1,
       lastError: "HTTP 503",
       lastDeployedAt: tA, // 墓標の flush は API を呼ばなかったので動かない
+      forcePending: false,
     });
     now += RETRY_DELAYS_MS[0]!;
     await q.tick(); // 再試行で成功
@@ -460,7 +497,7 @@ describe("DeployQueueLogic", () => {
     expect(storage.alarm).toBe(now + REBAKE_ALARM_MS);
     await q.tick();
     expect(deploys).toHaveLength(1); // 8 サイトを 1 回の配置で
-    expect(Object.keys(deploys[0]!.manifest).sort()).toEqual([...first, ...second].map((id) => staticPaths.site(id)).concat(staticPaths.preview("pv1")).sort());
+    expect(Object.keys(deploys[0]!.manifest).sort()).toEqual([...first, ...second].map((id) => staticPaths.site(id)).concat(staticPaths.preview("pv1"), staticPaths.editor("ed1")).sort());
     expect(storage.alarm).toBeNull();
   });
 
@@ -636,5 +673,423 @@ describe("DeployQueueLogic", () => {
     expect(errSpy).toHaveBeenCalledWith("static rebake failed", "site_a");
     const logged = JSON.stringify(errSpy.mock.calls);
     for (const secret of [token, "siteSalt", "settingsVersion", "edge.example", "nope"]) expect(logged).not.toContain(secret);
+  });
+
+  // ---- ビジュアルエディタ(段 1): エディタのファイルの配信・editorTrust の焼き込みと件数・強制の配置の待ち ----
+
+  /** manifest の全項目に実体がある(`/s/editor/undefined.js` のような欠けた項目が無い) */
+  async function expectServable(input: DeployInput): Promise<void> {
+    for (const [path, e] of Object.entries(input.manifest)) {
+      expect(path).not.toContain("undefined");
+      expect(typeof (await input.contentOf(e.hash))).toBe("string");
+    }
+  }
+  const textOf = async (input: DeployInput, path: string) => Buffer.from(await input.contentOf(input.manifest[path]!.hash), "base64").toString("utf8");
+  /** 更新の前の DO の形: previews の項目からエディタの欄を消し、エディタのファイルも消す */
+  function stripEditorFromPreviews(): void {
+    const previews = storage.data.get("previews") as Array<Record<string, unknown>>;
+    const editorFiles = previews.map((p) => p.editorFile).filter((h): h is string => typeof h === "string");
+    storage.data.set("previews", previews.map(({ editorHash: _h, editorFile: _f, editorSize: _s, ...rest }) => rest));
+    for (const h of editorFiles) storage.data.delete(`file:${h}`);
+    const meta = storage.data.get("meta") as { files: string[] };
+    storage.data.set("meta", { ...meta, files: meta.files.filter((h) => !editorFiles.includes(h)) });
+  }
+
+  it("legacy_previews_without_editor_upgrade: 旧形式の previews から新しい版の tick → 初めの配置 → 次の版の入れ替わりまで、manifest の全項目に実体がある", async () => {
+    const RT0: RuntimeBundle = { source: "/*RT0*/", hash: "rt0", previewSource: "/*PV0*/", previewHash: "pv0", editorSource: "/*ED0*/", editorHash: "ed0" };
+    await makeQueue(RT0).redeploySite(req("site_a", 10, 1));
+    stripEditorFromPreviews(); // エディタを持たない旧い deployer が配った状態
+    // 新しい版(RT)の tick: 焼き直し → 初めの配置
+    await makeQueue(RT, 10).tick();
+    const first = deploys.at(-1)!;
+    await expectServable(first);
+    expect(Object.keys(first.manifest).sort()).toEqual([staticPaths.site("site_a"), staticPaths.preview("pv1"), staticPaths.editor("ed1"), staticPaths.preview("pv0")].sort());
+    expect(await textOf(first, staticPaths.preview("pv0"))).toBe("/*PV0*/"); // 残すべき旧プレビューが取れる
+    expect(await textOf(first, staticPaths.editor("ed1"))).toBe("/*ED1*/");
+    // 次の版(RT2): pv0 が外れ、新しい 2 組(pv2+ed2・pv1+ed1)が残る
+    await makeQueue(RT2, 10).tick();
+    const second = deploys.at(-1)!;
+    await expectServable(second);
+    expect(Object.keys(second.manifest).sort()).toEqual(
+      [staticPaths.site("site_a"), staticPaths.preview("pv2"), staticPaths.editor("ed2"), staticPaths.preview("pv1"), staticPaths.editor("ed1")].sort(),
+    );
+    expect(await makeQueue(RT2).siteStatus("site_a")).toMatchObject({ pending: false, lastError: null });
+    expect(storage.alarm).toBeNull(); // 片づいている(配置は成功)
+  });
+
+  it("legacy_previews_same_preview_hash: プレビューの版が同じ旧形式の項目は、エディタの欄を足した項目に置き換わる", async () => {
+    await makeQueue(RT).redeploySite(req("site_a", 10, 1));
+    stripEditorFromPreviews();
+    await makeQueue(RT).redeploySite(req("site_a", 10, 2, 2));
+    const last = deploys.at(-1)!;
+    await expectServable(last);
+    expect(Object.keys(last.manifest).sort()).toEqual([staticPaths.site("site_a"), staticPaths.preview("pv1"), staticPaths.editor("ed1")].sort());
+    expect(storage.data.get("previews")).toHaveLength(1);
+  });
+
+  const ORIGIN_A = "https://admin-a.example";
+  const ORIGIN_B = "https://admin-b.example";
+  /** editorTrust 付きの依頼(origin の値で焼く) */
+  const reqT = async (siteId: string, epoch: number, seq: number, origin = ORIGIN_A, version = seq) => ({ ...req(siteId, epoch, seq, version), editorTrust: await editorTrustOf(siteId, origin) });
+  const elT = async (siteId: string, epoch: number, seq: number, origin = ORIGIN_A, version = seq) => ({ ...el(siteId, epoch, seq, version), editorTrust: await editorTrustOf(siteId, origin) });
+  /** 件数だけ(computedAt を除く) */
+  const countsOf = async (q: DeployQueueLogic, adminOrigin: string) => {
+    const t = (await q.instanceStatus({ adminOrigin })).editorTrust;
+    if (!t || t.state !== "ok") return t;
+    const { computedAt: _c, ...rest } = t;
+    return rest;
+  };
+  const TABLE_KEY = "editorTrustTable";
+
+  it("editor_trust_baked_only_when_requested: 依頼の editorTrust を焼き、digest にも入れる。欄の無い依頼では焼かない", async () => {
+    const q = makeQueue();
+    const withTrust = await reqT("site_a", 10, 1);
+    const r = await q.redeploySite(withTrust);
+    expect(r.state).toBe("deployed");
+    expect(await servedText("site_a")).toContain(`"editorTrust":"${withTrust.editorTrust}"`);
+    const d = await staticInputDigest({ config: withTrust.config, settings: withTrust.settings, apiBase: withTrust.apiBase, editorTrust: withTrust.editorTrust });
+    expect(r.acceptedDigest).toBe(d);
+    expect(d).not.toBe(await dig("site_a", 1));
+    await q.redeploySite(req("site_b", 20, 1));
+    expect(await servedText("site_b")).not.toContain("editorTrust");
+    expect((await q.siteStatus("site_b")).acceptedDigest).toBe(await dig("site_b", 1));
+    // まとめた依頼でも焼く
+    const c = await elT("site_c", 30, 1);
+    await q.redeploySites({ protocol: 1, sites: [c], flush: "soon" });
+    await q.tick();
+    expect(await servedText("site_c")).toContain(`"editorTrust":"${c.editorTrust}"`);
+  });
+
+  it("rebake_from_stored_input_without_editor_trust_stays_refusing: 欄の無い保存済みの入力から焼き直したファイルに editorTrust が無い", async () => {
+    await makeQueue(RT).redeploySite(req("site_a", 10, 1));
+    const b = await reqT("site_b", 20, 1);
+    await makeQueue(RT).redeploySite(b);
+    now += 60_000;
+    await makeQueue(RT2, 10).tick(); // runtime の更新で焼き直す
+    const a = (await servedText("site_a"))!;
+    expect(a.endsWith("/*RT2*/")).toBe(true);
+    expect(a).not.toContain("editorTrust");
+    const bText = (await servedText("site_b"))!;
+    expect(bText.endsWith("/*RT2*/")).toBe(true);
+    expect(bText).toContain(`"editorTrust":"${b.editorTrust}"`); // 欄のある保存済みの入力は同じ値で焼き直す
+  });
+
+  it("32 字の 16 進でない editorTrust の依頼は invalid_request(何も変えない)", async () => {
+    const q = makeQueue();
+    for (const bad of ["abc", "g".repeat(32), "A".repeat(32), "a".repeat(33), ""]) {
+      expect(await q.redeploySite({ ...req("site_a", 10, 1), editorTrust: bad })).toMatchObject({ state: "rejected", error: "invalid_request" });
+      expect(await q.redeploySites({ protocol: 1, sites: [{ ...el("site_a", 10, 1), editorTrust: bad }], flush: "soon" })).toEqual({ state: "rejected", sites: [], error: "invalid_request" });
+    }
+    expect(storage.data.has("index")).toBe(false);
+  });
+
+  it("instanceStatus({ adminOrigin }) は削除でない各サイトを 1 つの区分にだけ入れ、削除の途中は removing に別に数える", async () => {
+    const q = makeQueue();
+    await q.redeploySite(await reqT("s_match", 10, 1)); // 配った値 = 期待 → match
+    await q.redeploySite(await reqT("s_pend1", 11, 1, ORIGIN_B)); // 配った値が古く、後で受け付けた値が期待 → pending
+    await q.redeploySite(req("s_miss2", 12, 1)); // 配った値が無い(欄の無い依頼) → missing
+    await q.redeploySite(await reqT("s_stale", 13, 1, ORIGIN_B)); // 配った値も受け付けた値も期待と違う → stale
+    await q.redeploySite(await reqT("s_removing", 14, 1)); // 墓標を受け付けたが未配信 → removing
+    await q.redeploySite(await reqT("s_removed", 15, 1)); // 削除を配り終えた → どこにも数えない
+    await q.removeSite({ protocol: 1, siteId: "s_removed", generation: { epoch: 15, seq: SITE_REMOVED_SEQ } });
+    // 受け付けるだけで配らない(flush: later・tick しない)
+    await q.redeploySites({
+      protocol: 1,
+      sites: [
+        await elT("s_pend1", 11, 2), // 配った世代が受け付けた世代より古い
+        await elT("s_pend2", 16, 1), // 一度も配っていない、受け付けた値が期待 → pending
+        await elT("s_miss1", 17, 1, ORIGIN_B), // 一度も配っておらず、受け付けた値が期待と違う → missing
+        { siteId: "s_removing", generation: { epoch: 14, seq: SITE_REMOVED_SEQ }, remove: true as const },
+      ],
+      flush: "later",
+    });
+    const st = await q.instanceStatus({ adminOrigin: ORIGIN_A });
+    expect(st.editorTrust).toEqual({ state: "ok", adminOrigin: ORIGIN_A, match: 1, pending: 2, missing: 2, stale: 1, removing: 1, computedAt: new Date(now).toISOString() });
+    const t = st.editorTrust as { match: number; pending: number; missing: number; stale: number };
+    expect(t.match + t.pending + t.missing + t.stale).toBe(st.sites.filter((s) => !s.removed).length);
+    // 引数なしの呼び方では欄が無い(状態のほかの欄は同じ)
+    const plain = await q.instanceStatus();
+    expect(plain).not.toHaveProperty("editorTrust");
+    expect(plain.sites).toEqual(st.sites);
+  });
+
+  it("editor_trust_rebaked_for_all_sites_after_admin_url_change: adminOrigin を変えると配り終えたサイトが stale、作り直しを受け付けると pending、配り終えると match", async () => {
+    const q = makeQueue();
+    await q.redeploySite(await reqT("site_a", 10, 1));
+    await q.redeploySite(await reqT("site_b", 20, 1));
+    expect(await countsOf(q, ORIGIN_A)).toEqual({ state: "ok", adminOrigin: ORIGIN_A, match: 2, pending: 0, missing: 0, stale: 0, removing: 0 });
+    expect(await countsOf(q, ORIGIN_B)).toEqual({ state: "ok", adminOrigin: ORIGIN_B, match: 0, pending: 0, missing: 0, stale: 2, removing: 0 });
+    await q.redeploySites({ protocol: 1, sites: [await elT("site_a", 10, 2, ORIGIN_B), await elT("site_b", 20, 2, ORIGIN_B)], force: true, flush: "soon" });
+    expect(await countsOf(q, ORIGIN_B)).toMatchObject({ match: 0, pending: 2, missing: 0, stale: 0 });
+    await q.tick();
+    expect(await countsOf(q, ORIGIN_B)).toMatchObject({ match: 2, pending: 0, missing: 0, stale: 0 });
+    expect(await countsOf(q, ORIGIN_A)).toMatchObject({ match: 0, stale: 2 });
+  });
+
+  it("期待の値の表: 表にあるサイトは SHA-256 を呼ばず、増えた分だけ呼び、削除したサイトを表から消し、adminOrigin を変えると作り直す", async () => {
+    const q = makeQueue();
+    for (const [s, e] of [["site_a", 10], ["site_b", 20], ["site_c", 30]] as const) await q.redeploySite(await reqT(s, e, 1));
+    trustCalls = [];
+    await q.instanceStatus({ adminOrigin: ORIGIN_A });
+    expect(trustCalls.sort()).toEqual(["site_a", "site_b", "site_c"].map((s) => `${s}@${ORIGIN_A}`));
+    // (1) 表にあるサイトだけなら、何度呼んでも、中身の変わらない flush・tick の後も、DO の作り直しの後も呼ばない
+    trustCalls = [];
+    await q.instanceStatus({ adminOrigin: ORIGIN_A });
+    await Promise.all([1, 2, 3].map(() => q.instanceStatus({ adminOrigin: ORIGIN_A })));
+    await q.tick();
+    await q.redeploySite(await reqT("site_a", 10, 2, ORIGIN_A, 1)); // 中身が同じ(API を呼ばない flush)
+    await q.instanceStatus({ adminOrigin: ORIGIN_A });
+    await makeQueue().instanceStatus({ adminOrigin: ORIGIN_A }); // DO の作り直し(同じ storage)
+    expect(trustCalls).toEqual([]);
+    // (2) 新しいサイトの分だけ呼ぶ
+    await q.redeploySite(await reqT("site_d", 40, 1));
+    await q.instanceStatus({ adminOrigin: ORIGIN_A });
+    expect(trustCalls).toEqual([`site_d@${ORIGIN_A}`]);
+    // (3) 削除したサイトの項目が表から消える
+    await q.removeSite({ protocol: 1, siteId: "site_b", generation: { epoch: 20, seq: SITE_REMOVED_SEQ } });
+    trustCalls = [];
+    expect(await countsOf(q, ORIGIN_A)).toMatchObject({ match: 3, removing: 0 });
+    expect(trustCalls).toEqual([]);
+    const table = storage.data.get(TABLE_KEY) as { adminOrigin: string; sites: Array<[string, string]> };
+    expect(table.adminOrigin).toBe(ORIGIN_A);
+    expect(table.sites.map(([id]) => id).sort()).toEqual(["site_a", "site_c", "site_d"]);
+    expect(Object.fromEntries(table.sites)).toEqual({
+      site_a: await editorTrustOf("site_a", ORIGIN_A), site_c: await editorTrustOf("site_c", ORIGIN_A), site_d: await editorTrustOf("site_d", ORIGIN_A),
+    });
+    // (4) adminOrigin を変えると表を作り直す(削除でない全件の分だけ呼ぶ)
+    await q.instanceStatus({ adminOrigin: ORIGIN_B });
+    expect(trustCalls.sort()).toEqual(["site_a", "site_c", "site_d"].map((s) => `${s}@${ORIGIN_B}`));
+    expect((storage.data.get(TABLE_KEY) as { adminOrigin: string }).adminOrigin).toBe(ORIGIN_B);
+  });
+
+  it("期待の値の表が storage から消えても、新しい DeployQueueLogic が計算し直して同じ区分の結果になる", async () => {
+    const q = makeQueue();
+    await q.redeploySite(await reqT("site_a", 10, 1));
+    await q.redeploySite(await reqT("site_b", 20, 1, ORIGIN_B));
+    await q.redeploySite(req("site_c", 30, 1));
+    const before = await countsOf(q, ORIGIN_A);
+    expect(before).toMatchObject({ match: 1, stale: 1, missing: 1 });
+    storage.data.delete(TABLE_KEY); // 表だけが消えた(index・配った記録は残る)
+    trustCalls = [];
+    expect(await countsOf(makeQueue(), ORIGIN_A)).toEqual(before);
+    expect(trustCalls.sort()).toEqual(["site_a", "site_b", "site_c"].map((s) => `${s}@${ORIGIN_A}`));
+    // storage がまるごと空の DO で同じ依頼を流し直しても、同じ区分になる
+    storage = new MemStorage();
+    const fresh = makeQueue();
+    await fresh.redeploySite(await reqT("site_a", 10, 1));
+    await fresh.redeploySite(await reqT("site_b", 20, 1, ORIGIN_B));
+    await fresh.redeploySite(req("site_c", 30, 1));
+    expect(await countsOf(fresh, ORIGIN_A)).toEqual(before);
+  });
+
+  it("中身の変わらない instanceStatus({ adminOrigin }) は storage に put しない", async () => {
+    const q = makeQueue();
+    await q.redeploySite(await reqT("site_a", 10, 1));
+    const putSpy = vi.spyOn(storage, "put");
+    await q.instanceStatus({ adminOrigin: ORIGIN_A }); // 表を作る(1 回 put)
+    expect(putSpy.mock.calls.map(([k]) => k)).toEqual([TABLE_KEY]);
+    putSpy.mockClear();
+    await q.instanceStatus({ adminOrigin: ORIGIN_A });
+    await q.instanceStatus({ adminOrigin: ORIGIN_A });
+    expect(putSpy).not.toHaveBeenCalled();
+    putSpy.mockRestore();
+  });
+
+  it("表がそろったふだんの instanceStatus({ adminOrigin }) は storage を index・deployed・meta・表の 1 回ずつだけ読む", async () => {
+    const q = makeQueue();
+    await q.redeploySite(await reqT("site_a", 10, 1));
+    await q.redeploySite(await reqT("site_b", 20, 1));
+    await q.instanceStatus({ adminOrigin: ORIGIN_A }); // 表を作る
+    const getSpy = vi.spyOn(storage, "get");
+    expect(await countsOf(q, ORIGIN_A)).toMatchObject({ state: "ok", match: 2 });
+    expect(getSpy.mock.calls.map(([k]) => k).sort()).toEqual(["deployed", "index", "meta", TABLE_KEY].sort());
+    getSpy.mockRestore();
+  });
+
+  it("同じ origin で配った世代だけが進んだ直後の呼び出しは、新しい状態の区分を返す(覚えた区分を返さない)", async () => {
+    const q = makeQueue();
+    await q.redeploySite(await reqT("site_a", 10, 1, ORIGIN_B));
+    await q.redeploySites({ protocol: 1, sites: [await elT("site_a", 10, 2)], flush: "later" });
+    expect(await countsOf(q, ORIGIN_A)).toMatchObject({ match: 0, pending: 1 });
+    trustCalls = [];
+    await q.tick(); // 配信だけが進む
+    expect(await countsOf(q, ORIGIN_A)).toMatchObject({ match: 1, pending: 0 });
+    expect(trustCalls).toEqual([]); // 期待の値は表から(SHA-256 は呼ばない)
+  });
+
+  it("集計が失敗したら editorTrust は { state: failed } で、状態のほかの欄は返す(例外にしない)", async () => {
+    const q = makeQueue();
+    await q.redeploySite(await reqT("site_a", 10, 1));
+    trustFail = true;
+    const st = await q.instanceStatus({ adminOrigin: ORIGIN_A });
+    expect(st.editorTrust).toEqual({ state: "failed" });
+    const { editorTrust: _t, ...rest } = st;
+    expect(rest).toEqual(await q.instanceStatus());
+    expect(errSpy).toHaveBeenCalledWith("static editor trust count failed", "trust failed");
+    expect(storage.data.has(TABLE_KEY)).toBe(false); // 計算できた値が無ければ表を書かない(計算できた分は残す: 下の「途中で止められても」)
+    trustFail = false;
+    expect(await countsOf(q, ORIGIN_A)).toMatchObject({ state: "ok", match: 1 }); // 次の呼び出しで直る
+  });
+
+  it("forcePending: 全件一致で強制の作り直しを受け付けた後、別のサイトの flush で世代が進んでも、強制の配置が済むまで true", async () => {
+    const q = makeQueue();
+    await q.redeploySite(req("site_a", 10, 1, 1));
+    await q.redeploySite(req("site_b", 20, 1, 1));
+    expect((await q.instanceStatus()).forcePending).toBe(false);
+    await q.redeploySites({ protocol: 1, sites: [el("site_a", 10, 2, 1)], force: true, flush: "soon" }); // 同じ中身
+    await q.redeploySite(req("site_b", 20, 2, 1)); // 別のサイトの同期の flush(manifest が同じで API を呼ばない)
+    const st = await q.instanceStatus();
+    expect(st.sites.every((s) => s.deployed !== null && s.deployed.epoch === s.accepted.epoch && s.deployed.seq === s.accepted.seq)).toBe(true); // 配信待ちのサイトは無い
+    expect(st.forcePending).toBe(true);
+    expect((await q.instanceStatus({ adminOrigin: ORIGIN_A })).forcePending).toBe(true); // adminOrigin の有無に関わらず返す
+    expect(deploys).toHaveLength(2);
+    await q.tick(); // 強制の配置
+    expect(deploys).toHaveLength(3);
+    expect((await q.instanceStatus()).forcePending).toBe(false);
+  });
+
+  // 期待の値の表を 1 回で作り切れない規模(1 回に計算する SHA-256 に上限がある)
+  describe("期待の値の表を分けて作る", () => {
+    /** n 個のサイトを受け付ける(配らない。site_1 … の順) */
+    async function acceptSites(q: DeployQueueLogic, n: number, origin = ORIGIN_A): Promise<string[]> {
+      const ids = Array.from({ length: n }, (_, i) => `site_${String(i + 1).padStart(4, "0")}`);
+      for (let i = 0; i < ids.length; i += 5) {
+        const sites = await Promise.all(ids.slice(i, i + 5).map((id, j) => elT(id, 10 + i + j, 1, origin)));
+        await q.redeploySites({ protocol: 1, sites, flush: "later" });
+      }
+      return ids;
+    }
+    const tableOf = () => storage.data.get(TABLE_KEY) as { adminOrigin: string; sites: Array<[string, string]> } | undefined;
+    const tableIds = () => (tableOf()?.sites ?? []).map(([id]) => id).sort();
+
+    it("上限を超える件数: 1 回目は failed で表が途中まで保存され、続きの呼び出しで進み、そろった回で件数が正しい", async () => {
+      const q = makeQueue(RT, 2, 2);
+      const ids = await acceptSites(q, 5);
+      trustCalls = [];
+      // 1 回目: 2 件だけ計算して保存し、集計は failed(ほかの欄は返す)
+      const first = await q.instanceStatus({ adminOrigin: ORIGIN_A });
+      expect(first.editorTrust).toEqual({ state: "failed" });
+      const { editorTrust: _t, ...rest } = first;
+      expect(rest).toEqual(await q.instanceStatus());
+      expect(trustCalls).toHaveLength(2);
+      expect(tableOf()?.adminOrigin).toBe(ORIGIN_A);
+      expect(tableIds()).toEqual(ids.slice(0, 2));
+      // 表を作っている途中は失敗ではないので、失敗のログを出さない
+      expect(errSpy).not.toHaveBeenCalledWith("static editor trust count failed", expect.anything());
+      // 2 回目: 続きの 2 件
+      expect((await q.instanceStatus({ adminOrigin: ORIGIN_A })).editorTrust).toEqual({ state: "failed" });
+      expect(trustCalls).toHaveLength(4);
+      expect(tableIds()).toEqual(ids.slice(0, 4));
+      // 3 回目: 残りの 1 件を計算して、同じ回でそろった件数を返す
+      expect(await countsOf(q, ORIGIN_A)).toEqual({ state: "ok", adminOrigin: ORIGIN_A, match: 0, pending: 5, missing: 0, stale: 0, removing: 0 });
+      expect(trustCalls).toHaveLength(5);
+      expect(new Set(trustCalls).size).toBe(5); // 同じサイトを計算し直さない
+      expect(Object.fromEntries(tableOf()!.sites)).toEqual(Object.fromEntries(await Promise.all(ids.map(async (id) => [id, await editorTrustOf(id, ORIGIN_A)] as const))));
+      // そろった後は計算も put も無い
+      const putSpy = vi.spyOn(storage, "put");
+      trustCalls = [];
+      expect(await countsOf(q, ORIGIN_A)).toMatchObject({ state: "ok", pending: 5 });
+      expect(trustCalls).toEqual([]);
+      expect(putSpy).not.toHaveBeenCalled();
+    });
+
+    it("既定の上限(TRUST_HASH_BATCH)を超えると 1 回目は failed、次の回でそろう", async () => {
+      const q = makeQueue();
+      await acceptSites(q, TRUST_HASH_BATCH + 1);
+      trustCalls = [];
+      expect((await q.instanceStatus({ adminOrigin: ORIGIN_A })).editorTrust).toEqual({ state: "failed" });
+      expect(trustCalls).toHaveLength(TRUST_HASH_BATCH);
+      expect(await countsOf(q, ORIGIN_A)).toMatchObject({ state: "ok", pending: TRUST_HASH_BATCH + 1 });
+      expect(trustCalls).toHaveLength(TRUST_HASH_BATCH + 1);
+    });
+
+    it("途中で止められても保存済みの分は失われない(計算の失敗・DO の作り直し)", async () => {
+      const q = makeQueue(RT, 2, 2);
+      const ids = await acceptSites(q, 5);
+      trustCalls = [];
+      await q.instanceStatus({ adminOrigin: ORIGIN_A }); // 2 件を保存
+      expect(tableIds()).toEqual(ids.slice(0, 2));
+      // 2 回目の呼び出しの 2 件目の計算が失敗: 集計は failed、1 件目の計算と前の 2 件は残る
+      trustFailAt = 4;
+      expect((await q.instanceStatus({ adminOrigin: ORIGIN_A })).editorTrust).toEqual({ state: "failed" });
+      expect(errSpy).toHaveBeenCalledWith("static editor trust count failed", "trust failed");
+      expect(tableIds()).toEqual(ids.slice(0, 3));
+      trustFailAt = 0;
+      // DO の作り直し(同じ storage)でも、保存済みの分は計算し直さない
+      trustCalls = [];
+      expect(await countsOf(makeQueue(RT, 2, 2), ORIGIN_A)).toMatchObject({ state: "ok", pending: 5 });
+      expect(trustCalls.sort()).toEqual(ids.slice(3).map((id) => `${id}@${ORIGIN_A}`));
+    });
+
+    it("途中で adminOrigin を変えたら、表を最初から作り直す(前の origin の値を混ぜない)", async () => {
+      const q = makeQueue(RT, 2, 2);
+      const ids = await acceptSites(q, 5);
+      await q.instanceStatus({ adminOrigin: ORIGIN_A }); // A の 2 件
+      trustCalls = [];
+      expect((await q.instanceStatus({ adminOrigin: ORIGIN_B })).editorTrust).toEqual({ state: "failed" });
+      expect(trustCalls).toEqual(ids.slice(0, 2).map((id) => `${id}@${ORIGIN_B}`));
+      expect(tableOf()?.adminOrigin).toBe(ORIGIN_B);
+      expect(tableIds()).toEqual(ids.slice(0, 2));
+      await q.instanceStatus({ adminOrigin: ORIGIN_B });
+      expect(await countsOf(q, ORIGIN_B)).toMatchObject({ state: "ok", stale: 0, missing: 5 }); // 受け付けた値は A の値(期待 B と違う)
+      expect(Object.fromEntries(tableOf()!.sites)).toEqual(Object.fromEntries(await Promise.all(ids.map(async (id) => [id, await editorTrustOf(id, ORIGIN_B)] as const))));
+      // A に戻すと、また最初から
+      trustCalls = [];
+      expect((await q.instanceStatus({ adminOrigin: ORIGIN_A })).editorTrust).toEqual({ state: "failed" });
+      expect(trustCalls).toEqual(ids.slice(0, 2).map((id) => `${id}@${ORIGIN_A}`));
+    });
+
+    it("削除したサイトの掃除と途中の表が食い違わない(消えたサイトを表から外し、残りがそろえば ok)", async () => {
+      const q = makeQueue(RT, 2, 2);
+      const ids = await acceptSites(q, 5);
+      await q.instanceStatus({ adminOrigin: ORIGIN_A }); // ids[0], ids[1]
+      // 表にあるサイトと、まだ表に無いサイトを 1 つずつ削除する(墓標を配り終える)
+      await q.removeSite({ protocol: 1, siteId: ids[0]!, generation: { epoch: 10, seq: SITE_REMOVED_SEQ } });
+      await q.removeSite({ protocol: 1, siteId: ids[4]!, generation: { epoch: 14, seq: SITE_REMOVED_SEQ } });
+      trustCalls = [];
+      // 残りは ids[1](表にある)・ids[2]・ids[3](この回の 2 件)なので、この回でそろう
+      expect(await countsOf(q, ORIGIN_A)).toMatchObject({ state: "ok", match: 3, pending: 0, missing: 0, stale: 0, removing: 0 });
+      expect(trustCalls.sort()).toEqual([ids[2], ids[3]].map((id) => `${id}@${ORIGIN_A}`));
+      expect(tableIds()).toEqual([ids[1], ids[2], ids[3]]);
+    });
+
+    it("SHA-256 はロックの外で計算する: 計算を止めている間も受け付け・tick・引数なしの状態が進む", async () => {
+      const q = makeQueue(RT, 2, 10);
+      const ids = await acceptSites(q, 2);
+      const g = gateTrust(ORIGIN_A);
+      const pendingStatus = q.instanceStatus({ adminOrigin: ORIGIN_A });
+      await g.started;
+      // 計算の途中に、新しいサイトの受け付け(同期の flush を含む)・tick・引数なしの状態が待たされずに終わる
+      const timeout = <T>(p: Promise<T>) => Promise.race([p, new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 500))]);
+      expect(await timeout(q.redeploySite(await reqT("site_new", 90, 1)))).toMatchObject({ state: "deployed" });
+      expect(await timeout(q.tick())).toBeUndefined();
+      expect(await timeout(q.instanceStatus())).not.toBe("timeout");
+      // 計算の途中に削除したサイトは表に入れない
+      expect(await timeout(q.removeSite({ protocol: 1, siteId: ids[1]!, generation: { epoch: 11, seq: SITE_REMOVED_SEQ } }))).toMatchObject({ state: "deployed" });
+      g.release();
+      // 返す欄は計算の後の状態(新しいサイトが表に無いので failed)
+      const st = await pendingStatus;
+      expect(st.editorTrust).toEqual({ state: "failed" });
+      expect(st.sites.map((s) => s.siteId).sort()).toEqual([ids[0], ids[1], "site_new"].sort());
+      expect(tableIds()).toEqual([ids[0]]);
+      trustGate = null;
+      expect(await countsOf(q, ORIGIN_A)).toMatchObject({ state: "ok", match: 2, pending: 0, removing: 0 }); // 受け付けの同期の flush で両方とも配った
+      expect(tableIds()).toEqual([ids[0], "site_new"].sort());
+    });
+
+    it("計算の途中に別の origin の呼び出しが表を書いたら、その表に書き足さない", async () => {
+      const q = makeQueue(RT, 2, 10);
+      await acceptSites(q, 3);
+      const g = gateTrust(ORIGIN_A);
+      const pendingA = q.instanceStatus({ adminOrigin: ORIGIN_A });
+      await g.started;
+      expect(await countsOf(q, ORIGIN_B)).toMatchObject({ state: "ok", missing: 3 }); // B の表がそろう
+      g.release();
+      expect((await pendingA).editorTrust).toEqual({ state: "failed" });
+      const t = tableOf()!;
+      expect(t.adminOrigin).toBe(ORIGIN_B);
+      expect(t.sites).toHaveLength(3);
+      for (const [id, v] of t.sites) expect(v).toBe(await editorTrustOf(id, ORIGIN_B));
+    });
   });
 });

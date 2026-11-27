@@ -119,6 +119,11 @@ const handler = async (req, res) => {
     }
     return;
   }
+  // ビジュアルエディタの E2E の試しの opener(public/__e2e/)は 4174 番の口だけで配る(ページの 4173 番と origin を分ける。e2e/editor.spec.ts)
+  if (url.pathname.startsWith("/__e2e/") && PORT !== 4174) {
+    res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+    return res.end("not found");
+  }
   const path = url.pathname === "/" ? "/index.html" : url.pathname;
   try {
     const file = await readFile(join(ROOT, normalize(path).replace(/^([.][.][/\\])+/, "")));

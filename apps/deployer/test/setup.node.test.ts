@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { staticPaths } from "@wtt/core";
+import { EDITOR_HASH, EDITOR_SOURCE, PREVIEW_HASH, PREVIEW_SOURCE } from "@wtt/runtime/source";
 import { setupStatic } from "../scripts/setup-static";
 import type { CfApiConfig } from "../src/cf-api";
 
@@ -35,6 +37,36 @@ describe("setupStatic", () => {
     expect(f.calls).toContain("PUT /accounts/acc/workers/scripts/wtt-static");
     expect(f.calls).toContain("POST /zones/zone1/workers/routes");
     expect(log).toEqual(["script: created", "route www.example.com/s/*: created"]);
+  });
+
+  it("初めの asset にはプレビューとエディタのファイルが入り、ハッシュごとに中身が合う", async () => {
+    const f = fakeApi({ scriptExists: false, routes: [] });
+    const manifests: Array<Record<string, { hash: string; size: number }>> = [];
+    const uploaded = new Map<string, string>();
+    // 準備は manifest の全ハッシュを求め、アップロードの中身(base64)をハッシュごとに控える
+    const fn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const r = new Request(input, init);
+      const path = new URL(r.url).pathname.replace("/client/v4", "");
+      if (r.method === "POST" && path.endsWith("/assets-upload-session")) {
+        const { manifest } = (await r.json()) as { manifest: Record<string, { hash: string; size: number }> };
+        manifests.push(manifest);
+        return new Response(JSON.stringify({ success: true, result: { jwt: "j", buckets: [Object.values(manifest).map((e) => e.hash)] } }), { status: 200 });
+      }
+      if (r.method === "POST" && path === "/accounts/acc/workers/assets/upload") {
+        const form = await r.formData();
+        for (const [hash, file] of form) uploaded.set(hash, await (file as File).text());
+        return new Response(JSON.stringify({ success: true, result: { jwt: "done" } }), { status: 200 });
+      }
+      return f.fn(input, init);
+    }) as typeof fetch;
+    await setupStatic(cfg(fn), { routes: [] });
+    expect(manifests).toHaveLength(1);
+    const m = manifests[0]!;
+    expect(Object.keys(m).sort()).toEqual([staticPaths.editor(EDITOR_HASH), staticPaths.preview(PREVIEW_HASH)].sort());
+    const decode = (path: string) => Buffer.from(uploaded.get(m[path]!.hash)!, "base64").toString("utf8");
+    expect(decode(staticPaths.preview(PREVIEW_HASH))).toBe(PREVIEW_SOURCE);
+    expect(decode(staticPaths.editor(EDITOR_HASH))).toBe(EDITOR_SOURCE);
+    expect(m[staticPaths.editor(EDITOR_HASH)]!.size).toBe(new TextEncoder().encode(EDITOR_SOURCE).length);
   });
 
   it("スクリプトが既にあれば上書きしない(asset を消さない)", async () => {

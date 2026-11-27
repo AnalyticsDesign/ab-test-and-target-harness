@@ -2,7 +2,6 @@ import { applyD1Migrations, reset } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { compile } from "@wtt/core";
-import { edgeOrigin } from "../src/capabilities";
 import { getDb } from "../src/db";
 import { deriveDomainColumns, type DomainRow } from "../src/domains";
 import type { Env } from "../src/env";
@@ -125,7 +124,6 @@ describe("migration site_domains (B148)", () => {
     const db = getDb(env as unknown as Env);
     const fake = fakeDeployer();
     const e = { ...testEnv, DEPLOYER: fake } as Env;
-    const apiBase = edgeOrigin(testEnv);
     const after = { s_order: await staticInputOf("s_order"), s_share: await staticInputOf("s_share") };
     const settingsOf = (i: FakeStaticInput) => i.settings as { hosts: string[]; cookieDomains: string[] };
     expect(settingsOf(after.s_order).hosts).toEqual(["www.example.com", "shop.example.com"]);
@@ -139,7 +137,7 @@ describe("migration site_domains (B148)", () => {
       const g = genOf(await siteRow(id));
       fake.setSite(id, { accepted: g, deployed: g, input: before[id] });
     }
-    const first = await inspectStaticHealth(db, await fake.instanceStatus(), Date.now(), apiBase);
+    const first = await inspectStaticHealth(db, await fake.instanceStatus(), Date.now(), e);
     expect(first.health.pendingSites).toEqual([]);
     expect(first.health.mismatchSites).toEqual(sites);
     expect(first.health.needsAttention).toBe(true);
@@ -149,7 +147,7 @@ describe("migration site_domains (B148)", () => {
 
     // 明示の作り直し(POST /sites/:sid/static/redeploy が呼ぶものと同じ)で、新しい世代を今の入力で配る
     for (const id of sites) expect((await requestStaticDeploy(e, db, id, { force: true, recover: true })).state).toBe("deployed");
-    const second = await inspectStaticHealth(db, await fake.instanceStatus(), Date.now(), apiBase);
+    const second = await inspectStaticHealth(db, await fake.instanceStatus(), Date.now(), e);
     expect(second.health.mismatchSites).toEqual([]);
     expect(second.health.pendingSites).toEqual([]);
     for (const id of sites) expect((await siteRow(id)).static_stale).toBe(0);

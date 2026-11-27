@@ -1,12 +1,16 @@
 import { env } from "cloudflare:workers";
 import { sql } from "kysely";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { kvKeys, SITE_REMOVED_SEQ, staticInputDigest, type StaticDeployResult } from "@wtt/core";
+import { bakeBootstrap, editorTrustOf, kvKeys, SITE_REMOVED_SEQ, staticInputDigest, type StaticDeployResult } from "@wtt/core";
+import { RUNTIME_HASH, RUNTIME_SOURCE } from "@wtt/runtime/source";
 import { getDb } from "../src/db";
 import type { Env } from "../src/env";
-import { publishSite, type PublishResult } from "../src/publish";
+import { editorTrustCompute } from "../src/editor-trust";
+import { bootstrapGzipBytes, publishSite, type PublishResult } from "../src/publish";
+import { siteToSettings } from "../src/site-settings";
 import { bootstrapSettingsChanged, genOf, reconcileStatic, requestStaticDeploy } from "../src/static-delivery";
-import { call, fakeDeployer, inviteAndJoin, json, otherStaticInput, setupOwner, staticInputOf, statusOf, testEnv, userActor } from "./helpers";
+import { realDeployer } from "./real-deployer";
+import { call, createExperiment, fakeDeployer, inviteAndJoin, json, otherStaticInput, setupOwner, staticInputOf, statusOf, testEnv, userActor } from "./helpers";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -724,5 +728,113 @@ describe("デプロイ専用の Worker が D1 より先行・同じ世代で中�
     } finally {
       await unfreeze();
     }
+  });
+});
+
+// ビジュアルエディタの editorTrust(サイト ID と管理画面の origin から作る値)を、依頼・配信ファイルの本文・digest に通す。
+// 本物の deployer の中身(test/real-deployer.ts の DeployQueueLogic)に送り、配られた本文そのものを読む
+describe("editorTrust in static delivery", () => {
+  const ADMIN_A = "https://admin-a.example.com";
+  const trustIn = (text: string | null) => /"editorTrust":"([0-9a-f]{32})"/.exec(text ?? "")?.[1] ?? null;
+
+  it("bootstrap_bakes_editor_trust_from_admin_url", async () => {
+    const s = await publishedSite();
+    const d = realDeployer();
+    const envA = { ...testEnv, DEPLOYER: d, AB_ADMIN_URL: `${ADMIN_A}/some/path` } as Env;
+    const expected = await editorTrustOf(s.siteId, ADMIN_A); // origin はパスを落とした形
+    // 個別の依頼
+    expect((await requestStaticDeploy(envA, s.db, s.siteId)).state).toBe("deployed");
+    expect(d.requests.at(-1)!.editorTrust).toBe(expected);
+    expect(trustIn(await d.servedText(s.siteId))).toBe(expected);
+    // 一括の依頼(全サイトの作り直し → alarm の配置)
+    const reb = await json(await call("POST", "/static/rebuild", { token: s.token, body: {}, envOverride: { DEPLOYER: d, AB_ADMIN_URL: ADMIN_A } }));
+    expect(reb).toMatchObject({ requested: 1, failed: [] });
+    const el = d.batches.at(-1)!.sites[0]!;
+    expect("editorTrust" in el && el.editorTrust).toBe(expected);
+    await d.tick();
+    expect(trustIn(await d.servedText(s.siteId))).toBe(expected);
+  });
+
+  it("AB_ADMIN_URL が使えない・計算だけが失敗したときは欄ごと省き、配信と公開は通常どおり", async () => {
+    const cases: Array<{ label: string; url: string; failCompute?: true }> = [
+      { label: "http", url: "http://admin.example" },
+      { label: "broken", url: "not a url" },
+      { label: "compute fails", url: ADMIN_A, failCompute: true },
+    ];
+    const first = await publishedSite();
+    for (const c of cases) {
+      vi.restoreAllMocks();
+      const errors = errorLog();
+      if (c.failCompute) vi.spyOn(editorTrustCompute, "fn").mockRejectedValue(new Error("digest failed"));
+      const site = await json(await call("POST", `/workspaces/${first.workspaceId}/sites`, { token: first.token, body: { name: c.label, domains: [`${c.label.replace(/ /g, "-")}.example.com`] } }));
+      const s = { token: first.token, siteId: site.id as string };
+      const d = realDeployer();
+      const envOverride = { DEPLOYER: d, AB_ADMIN_URL: c.url };
+      // 公開(個別の依頼)は成功し、本文のハッシュ・読み戻し・配信の digest は通常どおり動く
+      const pub = await json(await call("POST", `/sites/${s.siteId}/publish`, { token: s.token, envOverride }));
+      expect(pub, c.label).toMatchObject({ ok: true, staticDeploy: "deployed" });
+      expect("editorTrust" in d.requests.at(-1)!, c.label).toBe(false);
+      const served = await d.servedText(s.siteId);
+      expect(served, c.label).toContain("self.__WTT_BOOT__=");
+      expect(served, c.label).not.toContain("editorTrust");
+      // 一括の依頼にも欄が無く、配った本文にも無い
+      expect(await json(await call("POST", "/static/rebuild", { token: s.token, body: {}, envOverride })), c.label).toMatchObject({ failed: [] });
+      const sent = d.batches.flatMap((r) => r.sites);
+      expect(sent.map((e) => e.siteId), c.label).toContain(s.siteId);
+      for (const e of sent) expect("editorTrust" in e, c.label).toBe(false);
+      await d.tick();
+      expect(await d.servedText(s.siteId), c.label).not.toContain("editorTrust");
+      if (c.failCompute) expect(errors.messages(), c.label).toContain("editor trust compute failed");
+    }
+  });
+
+  it("draft-bootstrap の本文には editorTrust を焼かない", async () => {
+    const s = await publishedSite();
+    const { id: eid } = await createExperiment(s.token, s.siteId);
+    const res = await call("GET", `/sites/${s.siteId}/experiments/${eid}/draft-bootstrap`, { token: s.token, envOverride: { AB_ADMIN_URL: ADMIN_A } });
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body).toContain("self.__WTT_BOOT__=");
+    expect(body).not.toContain("editorTrust");
+  });
+
+  it("static_digest_includes_editor_trust_consistently", async () => {
+    const s = await publishedSite();
+    const d = realDeployer();
+    const envA = { ...testEnv, DEPLOYER: d, AB_ADMIN_URL: ADMIN_A } as Env;
+    const input = await staticInputOf(s.siteId, envA);
+    expect(input.editorTrust).toBe(await editorTrustOf(s.siteId, ADMIN_A));
+    const withTrust = await staticInputDigest(input);
+    const { editorTrust: _t, ...bare } = input;
+    expect(await staticInputDigest(bare)).not.toBe(withTrust); // digest は editorTrust を含む
+    const recorded = async () => {
+      const g = genOf(await s.row());
+      const r = await s.db.selectFrom("static_deploy_requests").select("input_digest").where("site_id", "=", s.siteId).where("epoch", "=", g.epoch).where("seq", "=", g.seq).executeTakeFirstOrThrow();
+      return r.input_digest;
+    };
+    // 個別の依頼: 記録した digest・送った digest が同じ
+    expect(await requestStaticDeploy(envA, s.db, s.siteId)).toMatchObject({ state: "deployed", digest: withTrust });
+    expect(await recorded()).toBe(withTrust);
+    // 一括の依頼(作り直し)も同じ digest。deployer が受け付けた digest も同じで、配り終えた後の状態の GET に食い違いの印が立たない
+    await call("POST", "/static/rebuild", { token: s.token, body: {}, envOverride: { DEPLOYER: d, AB_ADMIN_URL: ADMIN_A } });
+    expect(await recorded()).toBe(withTrust);
+    expect((await d.siteStatus(s.siteId)).acceptedDigest).toBe(withTrust);
+    await d.tick();
+    const st = await json(await call("GET", "/static/status", { token: s.token, envOverride: { DEPLOYER: d, AB_ADMIN_URL: ADMIN_A } }));
+    expect(st).toMatchObject({ mismatchSites: [], undeliveredSites: [], unknownSites: [], pendingSites: [] });
+    // 自己修復(reconcileStatic)も同じ digest で比べて印を下ろす
+    expect((await s.row()).static_stale).toBe(1);
+    expect(await reconcileStatic(envA, s.db, await s.row(), () => {})).toEqual({ stale: false, mismatch: false });
+    // 公開の警告の大きさは、配る本文と同じく editorTrust を含めて測る
+    const row = await s.row();
+    const pubRow = await s.db.selectFrom("publishes").select("config_json").where("site_id", "=", s.siteId).where("version", "=", row.active_version!).executeTakeFirstOrThrow();
+    const config = JSON.parse(pubRow.config_json!);
+    const gz = async (text: string) => (await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer()).byteLength;
+    const bake = (trust?: string) =>
+      bakeBootstrap(config, siteToSettings(row), RUNTIME_SOURCE, { apiBase: input.apiBase, runtimeHash: RUNTIME_HASH, ...(trust ? { editorTrust: trust } : {}) });
+    expect(await bootstrapGzipBytes(envA, row, config)).toBe(await gz(bake(input.editorTrust)));
+    vi.spyOn(editorTrustCompute, "fn").mockRejectedValue(new Error("digest failed"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await bootstrapGzipBytes(envA, row, config)).toBe(await gz(bake()));
   });
 });

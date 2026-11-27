@@ -11,8 +11,11 @@ export type PreviewChangeReport = { changeId: string; type: Change["type"]; sele
  */
 export type PreviewReport = { experimentId: string; variantId: string; changes: PreviewChangeReport[]; error?: string };
 
-/** フラグメントから解釈した 1 件の要求。`error` があるものは適用も割当への反映もしない(report にだけ残す) */
-export type PreviewRequest = { experimentId: string; variantId: string; error?: string };
+/**
+ * フラグメントから解釈した 1 件の要求。`error` があるものは適用も割当への反映もしない(report にだけ残す)。
+ * `bare`: `#__ab_preview` の後が `=` で始まらない残り全体(項目の並びではない)。機能の起動(`~edit.`)には使わない
+ */
+export type PreviewRequest = { experimentId: string; variantId: string; error?: string; bare?: true };
 
 /**
  * 注入する `<style>` / `<script>` に載せる nonce。設置タグが後から `__WTT_NONCE__` を置くことがあるので
@@ -43,7 +46,7 @@ export function parsePreviewHash(hash: string): { preview: boolean; requests: Pr
   const rest = hash.slice(PREFIX.length);
   // "=" 以降が指定。"=" が無い残り(空でない)は丸ごと 1 つの不正な要求として扱う
   if (rest !== "" && !rest.startsWith("=")) {
-    return { preview: true, requests: [{ experimentId: decodePart(rest), variantId: "", error: "invalid preview request" }] };
+    return { preview: true, requests: [{ experimentId: decodePart(rest), variantId: "", error: "invalid preview request", bare: true }] };
   }
   const spec = rest.startsWith("=") ? rest.slice(1) : "";
   if (spec === "") return { preview: true, requests: [{ experimentId: "", variantId: "", error: "invalid preview request" }] };
@@ -66,6 +69,29 @@ export function parsePreviewHash(hash: string): { preview: boolean; requests: Pr
     requests.push({ experimentId, variantId });
   }
   return { preview: true, requests };
+}
+
+/** ビジュアルエディタの入口 `~edit.<n>[.<t>]`。`<n>`(合言葉)・`<t>`(当て直しの印)はどちらも 16 バイトの base64url(22 字) */
+const EDIT_ITEM_RE = /^~edit\.([A-Za-z0-9_-]{22})(?:\.(.*))?$/;
+const EDIT_TOKEN_RE = /^[A-Za-z0-9_-]{22}$/;
+
+/**
+ * `#__ab_preview=` の並びの中の、`~` で始まり `:` を含まない項目(parsePreviewHash では error 行になる)= プレビューの別ファイルが扱う機能の起動。
+ * report には出さない。`=` を欠く残り(`bare`)は入口の形ではないので機能の起動にせず、不正な要求の行として report に出す
+ */
+const isFeatureItem = (r: PreviewRequest): boolean => r.error !== undefined && !r.bare && r.variantId === "" && r.experimentId.startsWith("~");
+
+/**
+ * フラグメントの `~edit.<n>[.<t>]` を取り出す(入力は `parsePreviewHash(hash).requests`)。
+ * `~edit.` は最初の 1 つだけを受け、それが形に合わなければ後ろは見ずに null(2 つ目以降は無視する)。
+ * `<t>` は形に合わなければ捨てて `{ nonce }` を返す。段 1 では `<t>` を読み取るだけで、許しや送る中身には使わない
+ */
+export function parseEditorRequest(requests: PreviewRequest[]): { nonce: string; reload?: string } | null {
+  const item = requests.find((r) => isFeatureItem(r) && r.experimentId.startsWith("~edit."));
+  const m = item ? EDIT_ITEM_RE.exec(item.experimentId) : null;
+  if (!m) return null;
+  const reload = m[2];
+  return reload !== undefined && EDIT_TOKEN_RE.test(reload) ? { nonce: m[1]!, reload } : { nonce: m[1]! };
 }
 
 /** preview で強制適用する対象(config から解決済み) */
@@ -166,7 +192,9 @@ export function createPreviewEngine(
     if (syncRow) syncRow.error = err.message || "script error"; // inline の同期例外(DOM 挿入自体は成功している)
     // どちらでもない例外(inline スクリプトのタイマー等の非同期例外・ページ自身の例外)は帰属先が決まらないので report に載せない
   };
-  for (const { experimentId, variantId, error } of requests) {
+  for (const r of requests) {
+    if (isFeatureItem(r)) continue; // `~edit.` などの機能の起動は Experiment の指定ではない(report に出さない)
+    const { experimentId, variantId, error } = r;
     if (error !== undefined) {
       // 不正な指定 / 重複した Experiment は適用せず理由だけ残す(決定 39 (9))
       reports.push({ experimentId, variantId, changes: [], error });

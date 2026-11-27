@@ -4,7 +4,7 @@ import { z } from "zod";
 import { SITE_ID_RE } from "@wtt/core";
 import { requireSession, type AppEnv } from "../app";
 import { auditActor, writeAuditBefore } from "../audit";
-import { edgeOrigin } from "../capabilities";
+import { editorAdminOriginOf } from "../editor-trust";
 import { validationFailed } from "../errors";
 import { errorResponses } from "../openapi";
 import { requireInstanceAdmin } from "../roles";
@@ -34,6 +34,26 @@ const StaticHealthSchema = z.object({
   unpublishedWithFiles: z.number().int().describe("mismatchSites のうち、データベースでは未公開か、データベースに無いのに配信ファイルが残っているサイトの数(作り直しで配信ファイルを消す)"),
   removingInD1: z.number().int().describe("削除の途中のサイトの数(作り直しの対象外)"),
   needsAttention: z.boolean().describe("配置の失敗が続いている(lastError か failures)か、記録が食い違っている(mismatchSites・unknownSites・undeliveredSites)。更新待ち・削除の消え残りだけなら false"),
+  editorTrust: z
+    .object({
+      match: z.number().int().describe("管理画面とつなぐための値が、今の管理画面のアドレスの値で配られているサイトの数"),
+      stale: z.number().int().describe("管理画面とつなぐための値が、前の管理画面のアドレスの値のまま配られているサイトの数(全サイトの配信ファイルを作り直すと直る)"),
+      missing: z.number().int().describe("配信ファイルに管理画面とつなぐための値が入っていないサイトの数(全サイトの配信ファイルを作り直すと直る)"),
+      pending: z.number().int().describe("今の値を受け付けたが、まだ配り終えていないサイトの数"),
+      removing: z.number().int().describe("削除を受け付けたが、まだ配信ファイルが消えていないサイトの数"),
+      computedAt: z.string().describe("数えた時刻(ISO 8601)。表示のための値で、作り直しが済んだことの証拠にはならない"),
+    })
+    .nullable()
+    .describe(
+      "デプロイ専用の Worker が配っているサイトの配信ファイルに入っている、管理画面とつなぐための値の数(ビジュアルエディタが本物の管理画面を見分けるための値)。数えられないときは null で、理由は editorTrustUnavailable",
+    ),
+  editorTrustUnavailable: z
+    .enum(["admin_url_unusable", "deployer_old", "failed"])
+    .nullable()
+    .describe(
+      "editorTrust が null の理由。admin_url_unusable = 管理画面のアドレスの設定(AB_ADMIN_URL)が URL として読めないか https でない / deployer_old = デプロイ専用の Worker の版が古く、数えられない / failed = まだ数えられていない(数えている途中か、数えるのに失敗した。少し時間をおいてもう一度開く)。editorTrust があれば null",
+    ),
+  forcePending: z.boolean().describe("全サイトの作り直しの配置がまだ残っている(作り直しを受け付けた後、配り終えるまで true)"),
 });
 const RebuildBodySchema = z.strictObject({
   after: z.string().regex(SITE_ID_RE).optional().describe("前の応答の next。省略すると最初の頁から"),
@@ -63,8 +83,10 @@ staticDeliveryRoutes.get(
   requireSession,
   requireInstanceAdmin,
   async (c) => {
-    const status = await readInstanceStatus(c.env);
-    return c.json(await staticHealth(c.get("db"), status, Date.now(), edgeOrigin(c.env)));
+    // editorTrust の件数を数えさせるのはこの GET だけ(作り直しと Cron は adminOrigin を渡さない)。AB_ADMIN_URL が使えなければ渡さない
+    const adminOrigin = editorAdminOriginOf(c.env);
+    const status = await readInstanceStatus(c.env, { adminOrigin });
+    return c.json(await staticHealth(c.get("db"), status, Date.now(), c.env, adminOrigin));
   },
 );
 

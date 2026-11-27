@@ -9,7 +9,7 @@ import { VariantEditor } from "@/components/VariantEditor";
 import { DataLayerPreview } from "@/components/experiment/DataLayerPreview";
 import { ExperimentAnalyticsCard } from "@/components/experiment/ExperimentAnalyticsCard";
 import { siteDataLayerPreview } from "@/lib/datalayer-preview";
-import type { Variant } from "@/lib/types";
+import type { Site, Variant } from "@/lib/types";
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ refresh: vi.fn() }),
@@ -70,6 +70,8 @@ it.each([
     variantsLocked: false,
     memoDisabled: false,
     pageUrl: null,
+    site: {} as Site,
+    canPick: false,
     removable: false,
     imageMode: "off",
     single: false,

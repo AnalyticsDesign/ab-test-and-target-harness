@@ -1,8 +1,9 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { compile, CompileError, parseSiteSettings, kvKeys, analyticsWarnings, bakeBootstrap, staticPaths } from "../../packages/core/src/index";
+import { compile, CompileError, parseSiteSettings, kvKeys, analyticsWarnings, bakeBootstrap, staticPaths, editorAdminOrigin, editorTrustOf } from "../../packages/core/src/index";
 
-// usage: fixture <input.json> <output.json> [--kv-bulk <bulk.json>] [--static-dir <dir> [--api-base <origin>]]
+// usage: fixture <input.json> <output.json> [--kv-bulk <bulk.json>] [--static-dir <dir> [--api-base <origin>] [--admin-origin <origin>]]
+// --admin-origin: ビジュアルエディタの editorTrust(サイト ID とその管理画面の origin から作る値)を配信ファイルに焼く(E2E の試しの opener の origin)
 const args = process.argv.slice(2);
 // `--name <value>` を取り除いて値を返す(位置引数と混ぜて書けるように)
 function takeOption(name: string): { value: string | undefined; present: boolean } {
@@ -15,17 +16,27 @@ function takeOption(name: string): { value: string | undefined; present: boolean
 const kvBulk = takeOption("--kv-bulk");
 const staticOpt = takeOption("--static-dir");
 const apiBaseOpt = takeOption("--api-base");
+const adminOriginOpt = takeOption("--admin-origin");
 const bulkOut = kvBulk.value;
 const staticDir = staticOpt.value;
 const apiBase = apiBaseOpt.value;
+// 管理画面の origin(https、または localhost / 127.0.0.1 の http)。読めない値は usage の誤りにする
+const adminOrigin = (adminOriginOpt.value ? editorAdminOrigin(adminOriginOpt.value) : null) ?? undefined;
 const [input, output] = args;
-if (!input || !output || (kvBulk.present && !bulkOut) || (staticOpt.present && !staticDir) || (apiBaseOpt.present && (!apiBase || !staticDir))) {
-  console.error("usage: fixture <input.json> <output.json> [--kv-bulk <bulk.json>] [--static-dir <dir> [--api-base <origin>]]");
+if (
+  !input ||
+  !output ||
+  (kvBulk.present && !bulkOut) ||
+  (staticOpt.present && !staticDir) ||
+  (apiBaseOpt.present && (!apiBase || !staticDir)) ||
+  (adminOriginOpt.present && (!adminOrigin || adminOrigin !== adminOriginOpt.value || !staticDir))
+) {
+  console.error("usage: fixture <input.json> <output.json> [--kv-bulk <bulk.json>] [--static-dir <dir> [--api-base <origin>] [--admin-origin <origin>]]");
   process.exit(2);
 }
 
 // 引数の検査(上)で絞り込んだ値を引数で受ける(関数内では const の絞り込みが効かないため)
-async function main(input: string, output: string, bulkOut: string | undefined, staticDir: string | undefined, apiBase: string | undefined): Promise<void> {
+async function main(input: string, output: string, bulkOut: string | undefined, staticDir: string | undefined, apiBase: string | undefined, adminOrigin: string | undefined): Promise<void> {
   let raw: unknown;
   try {
     raw = JSON.parse(readFileSync(input, "utf8"));
@@ -61,20 +72,26 @@ async function main(input: string, output: string, bulkOut: string | undefined, 
   }
   if (staticDir) {
     // 決定 52: 配信専用の Worker の asset と同じパスに焼く(E2E の sample-site がこのディレクトリを /s/* で配る)
-    const { RUNTIME_SOURCE, RUNTIME_HASH, PREVIEW_SOURCE, PREVIEW_HASH } = await import("../../packages/runtime/generated/source");
-    const sitePath = join(staticDir, staticPaths.site(config.siteId));
-    mkdirSync(dirname(sitePath), { recursive: true });
-    writeFileSync(sitePath, bakeBootstrap(config, settings, RUNTIME_SOURCE, { apiBase: apiBase ?? null, runtimeHash: RUNTIME_HASH }));
-    const previewPath = join(staticDir, staticPaths.preview(PREVIEW_HASH));
-    mkdirSync(dirname(previewPath), { recursive: true });
-    writeFileSync(previewPath, PREVIEW_SOURCE);
+    // プレビュー・エディタの別ファイルも同じ配信元に置く(deployer と同じ。エディタはプレビューの別ファイルの配信元から読まれる)
+    const { RUNTIME_SOURCE, RUNTIME_HASH, PREVIEW_SOURCE, PREVIEW_HASH, EDITOR_SOURCE, EDITOR_HASH } = await import("../../packages/runtime/generated/source");
+    const editorTrust = adminOrigin ? await editorTrustOf(config.siteId, adminOrigin) : undefined;
+    const files: Array<[string, string]> = [
+      [staticPaths.site(config.siteId), bakeBootstrap(config, settings, RUNTIME_SOURCE, { apiBase: apiBase ?? null, runtimeHash: RUNTIME_HASH, ...(editorTrust ? { editorTrust } : {}) })],
+      [staticPaths.preview(PREVIEW_HASH), PREVIEW_SOURCE],
+      [staticPaths.editor(EDITOR_HASH), EDITOR_SOURCE],
+    ];
+    for (const [path, text] of files) {
+      const out = join(staticDir, path);
+      mkdirSync(dirname(out), { recursive: true });
+      writeFileSync(out, text);
+    }
   }
   console.log(
     `wrote ${output} (version ${config.version}, needsProfile=${config.needsProfile})${bulkOut ? ` and ${bulkOut}` : ""}`,
   );
 }
 
-main(input, output, bulkOut, staticDir, apiBase).catch((e) => {
+main(input, output, bulkOut, staticDir, apiBase, adminOrigin).catch((e) => {
   if (e instanceof CompileError) {
     console.error(`compile failed: ${e.code}: ${e.message}`);
   } else {

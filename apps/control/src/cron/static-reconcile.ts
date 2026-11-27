@@ -1,7 +1,6 @@
 // apps/control/src/cron/static-reconcile.ts
 import type { StaticInstanceStatus } from "@wtt/core";
 import { sql } from "kysely";
-import { edgeOrigin } from "../capabilities";
 import { toStatement } from "../db";
 import { clearStaticStaleQuery } from "../static-delivery";
 import { inspectStaticHealth, readInstanceStatus, rebuildStaticFiles, takeWithinPage, type StaticReconcileTargets } from "../static-health";
@@ -84,12 +83,12 @@ export const staticReconcileJob: CronJob = {
     if (!reserve("inspect")) return { more: true };
     let status: StaticInstanceStatus;
     try {
-      status = await readInstanceStatus(ctx.env);
+      status = await readInstanceStatus(ctx.env); // adminOrigin は渡さない(editorTrust の件数は数えさせない)
     } catch (e) {
       console.error(`cron ${NAME}: reading the deployer status failed; retrying on the next run`, e);
       return;
     }
-    const { rerequest, aheadToMark, toClear } = await inspectStaticHealth(ctx.db, status, ctx.now, edgeOrigin(ctx.env));
+    const { rerequest, aheadToMark, toClear } = await inspectStaticHealth(ctx.db, status, ctx.now, ctx.env);
 
     // DO が D1 より古い向き: 依頼し直す(枠の番号で回した位置から、25 件と config の合計のバイト数まで)
     let requested = 0;

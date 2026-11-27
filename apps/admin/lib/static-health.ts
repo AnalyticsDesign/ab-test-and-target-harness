@@ -1,4 +1,4 @@
-import type { RebuildResult, StaticHealthView } from "./types";
+import type { EditorTrust, EditorTrustUnavailable, RebuildResult, StaticHealthView } from "./types";
 
 /**
  * 7o K14: 設置タグの配信ファイルの配置の状態(GET /static/status。システム管理者だけ)を、全ページの帯・配信ファイルの画面・
@@ -39,7 +39,43 @@ export function parseStaticHealth(data: unknown): StaticHealthView | null {
     isInt(o.unpublishedWithFiles) &&
     isInt(o.removingInD1) &&
     typeof o.needsAttention === "boolean";
-  return ok ? (data as StaticHealthView) : null;
+  if (!ok) return null;
+  // forcePending を読めない(欠けている・boolean でない)応答では、件数がそろっていても残りの有無が分からないので、集計ごと確かめられないにする
+  // (件数だけで「残りなし」と見えないように)
+  const forceKnown = typeof o.forcePending === "boolean";
+  const trust = forceKnown ? parseEditorTrust(o.editorTrust) : null;
+  const reason = o.editorTrustUnavailable;
+  return {
+    ...(data as StaticHealthView),
+    editorTrust: trust,
+    // 集計が無い・形が合わないときは「確かめられない」(理由が読めなければ failed)
+    editorTrustUnavailable: trust ? null : reason === "admin_url_unusable" || reason === "deployer_old" ? reason : "failed",
+    forcePending: o.forcePending === true,
+  };
+}
+
+/** editorTrust の集計の形を確かめる(件数は 0 以上の整数、computedAt は読める時刻の文字列。合わなければ null) */
+function parseEditorTrust(v: unknown): EditorTrust | null {
+  if (typeof v !== "object" || v === null) return null;
+  const t = v as Record<string, unknown>;
+  const n = (x: unknown): x is number => isInt(x) && Number.isInteger(x) && x >= 0;
+  if (!(n(t.match) && n(t.stale) && n(t.missing) && n(t.pending) && n(t.removing))) return null;
+  if (typeof t.computedAt !== "string" || Number.isNaN(Date.parse(t.computedAt))) return null;
+  return { match: t.match, stale: t.stale, missing: t.missing, pending: t.pending, removing: t.removing, computedAt: t.computedAt };
+}
+
+/**
+ * 最新の要求だけを採るための連番(begin() で要求を始め、返った isLatest() が真のときだけ結果を表示に使う)。
+ * computedAt は失敗の応答には無いので、順の判定には使わない
+ */
+export function createLatestGate(): { begin: () => () => boolean } {
+  let seq = 0;
+  return {
+    begin: () => {
+      const mine = ++seq;
+      return () => mine === seq;
+    },
+  };
 }
 
 /** 作り直しで直る記録の問題の数(食い違い + 記録に無い + 依頼が届いていない)。帯の数と、作り直しのボタンを主ボタンにするか(決まり 2.4) */
@@ -61,16 +97,56 @@ export function staticHealthBannerText(s: StaticHealthState): string | null {
   return n > 0 ? `設置タグの配信ファイルの記録が食い違っています(${n} サイト)。公開中の全サイトの配信ファイルを作り直してください` : null;
 }
 
-export type StaticHealthRow = { label: string; state: { kind: "ok" | "warn" | "danger" | "text"; text: string }; description: string };
+/** at があれば、状態の欄にその時刻(ISO)を見ている人のタイムゾーンで描く */
+export type StaticHealthRow = { label: string; state: { kind: "ok" | "warn" | "danger" | "text"; text: string }; description: string; at?: string };
+export type TrustRow = StaticHealthRow;
+/** 直前の表の取り直しの結果(失敗なら、前の件数を残さず「確かめられません」にする) */
+export type LastFetch = "ok" | "failed";
+
+export const TRUST_LABEL = "管理画面とつなぐための値";
+const TRUST_UNAVAILABLE_TEXT: Record<EditorTrustUnavailable, string> = {
+  admin_url_unusable: "管理画面のアドレスの設定が使える形(https の URL)になっているかを確かめてください。",
+  deployer_old: "デプロイ専用の Worker の版が古く、数えられません。デプロイ専用の Worker を更新してください。",
+  failed: "まだ確かめられていません。数えている途中か、数えるのに失敗しました。少し時間をおいて、もう一度開いてください。",
+};
+
+/**
+ * 「管理画面とつなぐための値」の行(+ 確かめた時刻の行)。件数は 一致・古い値・値が無い・未配信。
+ * 直前の取り直しが失敗(lastFetch)・view が無い・集計が無いときは、前の件数を残さず「確かめられません」に理由を添える
+ */
+export function trustRowsOf(view: StaticHealthView | null, lastFetch: LastFetch): TrustRow[] {
+  const t = lastFetch === "ok" && view ? view.editorTrust : null;
+  if (!t) {
+    const reason: EditorTrustUnavailable = lastFetch === "ok" && view?.editorTrustUnavailable ? view.editorTrustUnavailable : "failed";
+    return [{ label: TRUST_LABEL, state: { kind: "warn", text: "確かめられません" }, description: TRUST_UNAVAILABLE_TEXT[reason] }];
+  }
+  const fix = t.stale + t.missing > 0;
+  // 未配信が残っている・全サイトの作り直しの配置が残っている間も、まだ完了ではないので緑にしない
+  const settled = !fix && t.pending === 0 && !view?.forcePending;
+  const lines = [
+    ...(fix ? ["古い値・値が無いサイトは、「公開中の全サイトの配信ファイルを作り直す」で直ります。"] : []),
+    // 未配信だけで warn のときも、緑にしない理由を書く(「—」のままにしない)
+    ...(t.pending > 0 ? ["未配信のサイトは、配信ファイルを配り終えるのを待っています。"] : []),
+    ...(view?.forcePending ? ["全サイトの作り直しの配置がまだ残っています。"] : []),
+  ];
+  return [
+    {
+      label: TRUST_LABEL,
+      state: { kind: settled ? "ok" : "warn", text: `一致 ${t.match}・古い値 ${t.stale}・値が無い ${t.missing}・未配信 ${t.pending}` },
+      description: lines.length > 0 ? lines.join("") : "—",
+    },
+    { label: "管理画面とつなぐための値を確かめた時刻", state: { kind: "text", text: t.computedAt }, description: "—", at: t.computedAt },
+  ];
+}
 
 const count = (ids: string[]): StaticHealthRow["state"] => (ids.length > 0 ? { kind: "warn", text: `${ids.length} サイト` } : { kind: "ok", text: "なし" });
 
 /**
- * 表「配置の状態」の 8 行(モックの statusRows の 7 行 +「更新の依頼が届いていないサイト」)。
+ * 表「配置の状態」の 8 行 + 管理画面とつなぐための値の行(モックの statusRows の 7 行 +「更新の依頼が届いていないサイト」)。
  * 「最後のエラー」の行の状態のエラーの本文(<code>)と、「最後に成功した時刻」の時刻(見ている人のタイムゾーン)は画面が描く。
  * 時刻の text は時刻が無いときの「—」か、ISO の文字列(画面が LocalTime で置き換える。サーバーとブラウザで書式がずれないように)
  */
-export function staticHealthRows(h: StaticHealthView): StaticHealthRow[] {
+export function staticHealthRows(h: StaticHealthView, lastFetch: LastFetch = "ok"): StaticHealthRow[] {
   return [
     { label: "更新待ちのサイト", state: count(h.pendingSites), description: "公開した内容がまだ配信ファイルになっていないサイト。訪問者には前の配信ファイルが届きます。自動で再試行します。" },
     {
@@ -101,6 +177,7 @@ export function staticHealthRows(h: StaticHealthView): StaticHealthRow[] {
       state: count(h.undeliveredSites),
       description: "データベースでは内容が新しくなっているのに、デプロイ専用の Worker に更新の依頼が届いていないサイト。15 分ごとの定期処理が依頼し直します。",
     },
+    ...trustRowsOf(h, lastFetch),
   ];
 }
 

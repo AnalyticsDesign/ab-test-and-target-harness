@@ -1,6 +1,6 @@
 import { pathToFileURL } from "node:url";
 import { STATIC_HEADERS_FILE, STATIC_SCRIPT_COMPATIBILITY_DATE, STATIC_SCRIPT_SOURCE, staticPaths } from "@wtt/core";
-import { PREVIEW_HASH, PREVIEW_SOURCE } from "@wtt/runtime/source";
+import { EDITOR_HASH, EDITOR_SOURCE, PREVIEW_HASH, PREVIEW_SOURCE } from "@wtt/runtime/source";
 import { assetHash, toBase64 } from "../src/assets";
 import { deployAssets, ensureRoute, scriptExists, setWorkersDev, STATIC_SCRIPT_NAME_RE, zoneIdOf, type CfApiConfig } from "../src/cf-api";
 
@@ -26,12 +26,21 @@ export async function setupStatic(cfg: CfApiConfig, opts: SetupOptions): Promise
   if (await scriptExists(cfg)) {
     log.push("script: exists (kept)");
   } else {
-    // 中身はプレビューのファイルだけ。Site のファイルはデプロイ専用の Worker の最初のデプロイで入る
-    const { b64, size } = toBase64(PREVIEW_SOURCE);
-    const hash = await assetHash(b64, "js");
+    // 中身はプレビューとエディタのファイル(同じ build の組)だけ。Site のファイルはデプロイ専用の Worker の最初のデプロイで入る
+    const files = new Map<string, string>(); // asset のハッシュ → 中身(base64)
+    const fileOf = async (source: string) => {
+      const { b64, size } = toBase64(source);
+      const hash = await assetHash(b64, "js");
+      files.set(hash, b64);
+      return { hash, size };
+    };
     await deployAssets(cfg, {
-      manifest: { [staticPaths.preview(PREVIEW_HASH)]: { hash, size } },
-      contentOf: async () => b64,
+      manifest: { [staticPaths.preview(PREVIEW_HASH)]: await fileOf(PREVIEW_SOURCE), [staticPaths.editor(EDITOR_HASH)]: await fileOf(EDITOR_SOURCE) },
+      contentOf: async (h) => {
+        const b64 = files.get(h);
+        if (b64 === undefined) throw new Error(`missing file ${h}`);
+        return b64;
+      },
       headersFile: STATIC_HEADERS_FILE,
       scriptSource: STATIC_SCRIPT_SOURCE,
       compatibilityDate: STATIC_SCRIPT_COMPATIBILITY_DATE,

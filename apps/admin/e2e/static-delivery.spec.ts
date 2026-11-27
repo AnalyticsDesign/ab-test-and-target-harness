@@ -50,6 +50,20 @@ const stateCell = (page: Page, label: string) =>
     .getByRole("cell")
     .nth(1);
 
+/** 管理画面とつなぐための値(editorTrust)の件数(GET /static/status)。件数が無い導入(管理画面のアドレスが使えない・古い deployer)なら null */
+type TrustCounts = { match: number; stale: number; missing: number; pending: number };
+async function trustCounts(page: Page): Promise<TrustCounts | null> {
+  const res = await page.request.get(STATUS_PATH, { headers: controlHeaders() });
+  expect(res.status(), "GET /static/status").toBe(200);
+  const t = ((await res.json()) as { editorTrust?: TrustCounts | null }).editorTrust;
+  return t ? { match: t.match, stale: t.stale, missing: t.missing, pending: t.pending } : null;
+}
+/** 表の「管理画面とつなぐための値」の行の状態の文(一致 N・古い値 N・値が無い N・未配信 N)を数にする。形が違えば null */
+function parseTrustRow(text: string | null): TrustCounts | null {
+  const m = /^一致 (\d+)・古い値 (\d+)・値が無い (\d+)・未配信 (\d+)$/.exec((text ?? "").trim());
+  return m ? { match: Number(m[1]), stale: Number(m[2]), missing: Number(m[3]), pending: Number(m[4]) } : null;
+}
+
 test.afterEach(async ({ request }) => {
   await setFakeApiFailing(request, false);
 });
@@ -57,6 +71,21 @@ test.afterEach(async ({ request }) => {
 test("instance admins see the static delivery banner while deploys fail, members do not, and the rebuild of all sites clears it", async ({ browser, page, request }) => {
   test.setTimeout(150_000);
   await login(page);
+  // 管理画面とつなぐための値の件数を、専用の Site を作る前に控える(E2E の AB_ADMIN_URL は http://localhost:3000 = 使える形なので件数が出る)。
+  // ほかの project の配置が残っていると数が動くので、2 回続けて同じ数になるまで待ってから控える(導入全体の未配信が 0 であることは求めない)。
+  // 1 件や導入全体の等式には固定しない(ほかの project も専用のサイトを作り、この spec は偽の API をわざと失敗させるため)
+  // 10 秒のうちに落ち着かない・途中で件数が出なくなったときは、理由を書いて落とす(黙って動いている値を控えない)
+  const reads: Array<TrustCounts | null> = [await trustCounts(page)];
+  let m0: TrustCounts | null = null;
+  for (let i = 0; i < 10 && m0 === null; i++) {
+    const prev = reads[reads.length - 1]!;
+    expect(prev, `管理画面とつなぐための値の件数が出る(E2E の管理画面のアドレスは使える形)。読んだ値: ${JSON.stringify(reads)}`).not.toBeNull();
+    await page.waitForTimeout(1_000);
+    const again = await trustCounts(page);
+    reads.push(again);
+    if (again !== null && JSON.stringify(again) === JSON.stringify(prev)) m0 = again;
+  }
+  if (m0 === null) throw new Error(`管理画面とつなぐための値の件数が 10 秒のうちに落ち着かない(2 回続けて同じ数にならない)ので、作る前の数を控えられない。読んだ値: ${JSON.stringify(reads)}`);
 
   // メンバー(閲覧者)を招待して入れておく(失敗のあいだの確認に使う。受諾したコンテキストはログイン済み)
   await openMembers(page);
@@ -148,6 +177,18 @@ test("instance admins see the static delivery banner while deploys fail, members
         { timeout: 30_000, intervals: [1_000, 2_000] },
       )
       .toEqual(["なし", "なし"]);
+    // 作り直しの後、管理画面とつなぐための値の一致がこの Site の分だけ増え(m0 + 1)、古い値・値が無いは作る前から増えない(未配信は見ない)。
+    // 作り直しの配置が残っている間は数が動くので、表を読み直して待つ
+    await expect
+      .poll(
+        async () => {
+          await page.reload();
+          const t = parseTrustRow(await stateCell(page, "管理画面とつなぐための値").textContent());
+          return t && { match: t.match, staleNotIncreased: t.stale <= m0.stale, missingNotIncreased: t.missing <= m0.missing };
+        },
+        { timeout: 30_000, intervals: [1_000, 2_000] },
+      )
+      .toEqual({ match: m0.match + 1, staleNotIncreased: true, missingNotIncreased: true });
     // 帯はクライアントで取るので、読み直した後の帯の状態の GET の応答とハイドレーションを待ってから、出ていないことを見る
     const fetched = page.waitForResponse((r) => new URL(r.url()).pathname === STATUS_PATH && r.status() === 200);
     await page.reload();

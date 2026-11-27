@@ -11331,10 +11331,76 @@
           "200": {
             "application/json": {
               "properties": {
+                "editorTrust": {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "computedAt": {
+                          "type": "string"
+                        },
+                        "match": {
+                          "maximum": 9007199254740991,
+                          "minimum": -9007199254740991,
+                          "type": "integer"
+                        },
+                        "missing": {
+                          "maximum": 9007199254740991,
+                          "minimum": -9007199254740991,
+                          "type": "integer"
+                        },
+                        "pending": {
+                          "maximum": 9007199254740991,
+                          "minimum": -9007199254740991,
+                          "type": "integer"
+                        },
+                        "removing": {
+                          "maximum": 9007199254740991,
+                          "minimum": -9007199254740991,
+                          "type": "integer"
+                        },
+                        "stale": {
+                          "maximum": 9007199254740991,
+                          "minimum": -9007199254740991,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "computedAt",
+                        "match",
+                        "missing",
+                        "pending",
+                        "removing",
+                        "stale"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "editorTrustUnavailable": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "admin_url_unusable",
+                        "deployer_old",
+                        "failed"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "failures": {
                   "maximum": 9007199254740991,
                   "minimum": -9007199254740991,
                   "type": "integer"
+                },
+                "forcePending": {
+                  "type": "boolean"
                 },
                 "lastDeployedAt": {
                   "type": [
@@ -11398,7 +11464,10 @@
                 }
               },
               "required": [
+                "editorTrust",
+                "editorTrustUnavailable",
                 "failures",
+                "forcePending",
                 "lastDeployedAt",
                 "lastError",
                 "mismatchSites",

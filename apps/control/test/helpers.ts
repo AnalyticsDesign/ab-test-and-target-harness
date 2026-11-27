@@ -4,6 +4,8 @@ import { sql } from "kysely";
 import { expect, vi } from "vitest";
 import {
   compareGeneration,
+  editorAdminOrigin,
+  editorTrustOf,
   kvKeys,
   nextUtcMidnight,
   SITE_REMOVED_SEQ,
@@ -1044,7 +1046,9 @@ export function setupReq(email = "owner@example.com"): Request {
  * closure で書き、this を使わない(`{ ...fake, siteStatus }` と展開して使うテストがあるため)
  */
 type FakeDeployerMode = "deploy" | "pending" | "throw" | "hang";
-export type FakeStaticInput = { config: unknown; settings: unknown; apiBase: string | null };
+export type FakeStaticInput = { config: unknown; settings: unknown; apiBase: string | null; editorTrust?: string };
+/** 依頼の editorTrust を入力に写す(本物の DO と同じく、欄が無ければ焼かない) */
+const trustOf = (req: { editorTrust?: string }) => (req.editorTrust !== undefined ? { editorTrust: req.editorTrust } : {});
 type FakeStaticSite = {
   accepted: StaticGeneration | null;
   deployed: StaticGeneration | null;
@@ -1067,6 +1071,9 @@ export function fakeDeployer(initialMode: FakeDeployerMode = "deploy") {
   let tombstoneDeployed: StaticGeneration | null | undefined; // undefined = 配り終えた墓標 / それ以外 = 受け付けただけで deployed がこの世代
   let removeHook: ((req: StaticRemoveRequest) => Promise<StaticDeployResult | void>) | null = null;
   let meta: { failures: number; lastError: string | null; lastDeployedAt: string | null } = { failures: 0, lastError: null, lastDeployedAt: null };
+  /** instanceStatus が受けた引数(adminOrigin を渡したか)と、返す editorTrust・forcePending(setInstanceExtra。既定は欄なし = 古い deployer の形) */
+  const statusCalls: Array<{ adminOrigin?: string } | undefined> = [];
+  let extra: Pick<StaticInstanceStatus, "editorTrust" | "forcePending"> = {};
 
   const emptySite = (): FakeStaticSite => ({ accepted: null, deployed: null, deployedAt: null, removed: false, history: [], historyFrom: null });
   const siteOf = (siteId: string): FakeStaticSite => {
@@ -1163,6 +1170,8 @@ export function fakeDeployer(initialMode: FakeDeployerMode = "deploy") {
       },
     ): void;
     setMeta(v: { failures?: number; lastError?: string | null; lastDeployedAt?: string | null }): void;
+    statusCalls: typeof statusCalls;
+    setInstanceExtra(v: Pick<StaticInstanceStatus, "editorTrust" | "forcePending">): void;
     setMode(m: FakeDeployerMode): void;
     flush(): Promise<void>;
   } = {
@@ -1184,13 +1193,15 @@ export function fakeDeployer(initialMode: FakeDeployerMode = "deploy") {
       });
     },
     setMeta(v) { meta = { ...meta, ...v }; },
+    statusCalls,
+    setInstanceExtra(v) { extra = v; },
     setMode(m) { mode = m; },
     flush,
     async redeploySite(req) {
       deploys.push(req);
       await reachable();
       try {
-        await accept(req.siteId, req.generation, { config: req.config, settings: req.settings, apiBase: req.apiBase });
+        await accept(req.siteId, req.generation, { config: req.config, settings: req.settings, apiBase: req.apiBase, ...trustOf(req) });
       } catch {
         return { ...(await resultFor(req.siteId, req.generation)), state: "rejected", error: "invalid_payload" };
       }
@@ -1222,7 +1233,7 @@ export function fakeDeployer(initialMode: FakeDeployerMode = "deploy") {
       for (const e of req.sites) {
         let ok = true;
         try {
-          await accept(e.siteId, e.generation, "remove" in e ? null : { config: e.config, settings: e.settings, apiBase: e.apiBase });
+          await accept(e.siteId, e.generation, "remove" in e ? null : { config: e.config, settings: e.settings, apiBase: e.apiBase, ...trustOf(e) });
         } catch {
           ok = false;
         }
@@ -1231,7 +1242,8 @@ export function fakeDeployer(initialMode: FakeDeployerMode = "deploy") {
       }
       return { state: "accepted", sites: out };
     },
-    async instanceStatus() {
+    async instanceStatus(...args: [opts?: { adminOrigin?: string }]) {
+      statusCalls.push(args.length === 0 ? undefined : args[0]);
       await reachable();
       const list: StaticInstanceStatus["sites"] = [];
       for (const [siteId, s] of sites) {
@@ -1243,7 +1255,7 @@ export function fakeDeployer(initialMode: FakeDeployerMode = "deploy") {
         if (!s.accepted) continue;
         list.push({ siteId, accepted: s.accepted, deployed: s.deployed, removed: s.removed, ...(await digestsOf(s)) });
       }
-      return { sites: list, ...meta };
+      return { sites: list, ...meta, ...extra };
     },
   };
   return d;
@@ -1291,7 +1303,10 @@ export async function staticInputOf(siteId: string, envLike: Env = testEnv): Pro
     .where("site_id", "=", siteId)
     .where("version", "=", row.active_version!)
     .executeTakeFirstOrThrow();
-  return { config: JSON.parse(pub.config_json!), settings: siteToSettings(row), apiBase: edgeOrigin(envLike) };
+  // editorTrust は control の deployInputFor と同じ(envLike の AB_ADMIN_URL が使えるときだけ)
+  const origin = editorAdminOrigin(envLike.AB_ADMIN_URL);
+  const input: FakeStaticInput = { config: JSON.parse(pub.config_json!), settings: siteToSettings(row), apiBase: edgeOrigin(envLike) };
+  return origin === null ? input : { ...input, editorTrust: await editorTrustOf(siteId, origin) };
 }
 /** 入力の bootstrap に焼く設定だけを変えた、別の中身の入力(同じ世代で中身が違う状態を作る) */
 export function otherStaticInput(input: FakeStaticInput): FakeStaticInput {

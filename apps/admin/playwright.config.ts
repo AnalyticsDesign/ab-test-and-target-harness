@@ -138,5 +138,8 @@ export default defineConfig({
     // B69 and: 対象 URL の「かつ」の条件(足す・繰り上げ・値を空にする・空の保存の止め・行の削除・保存と再読み込み)。専用のサイトを作る。
     // ファイル名まで絞る(リポジトリのディレクトリ名に「and」が入るため)
     { name: "and-conditions", testMatch: /and-conditions\.spec\.ts$/, dependencies: ["publish"], use: { browserName: "chromium" } },
+    // ビジュアルエディタ段 1(要素を選ぶ): 本物の窓・MessagePort・opener での、つなぎ方・罠の拒否・文書の入れ替わり・時計での待ち。専用のサイトを 2 つ作って公開し、
+    // 試しのページは偽の API(8791)の /__e2e/page/*。ファイル名まで絞る(作業ディレクトリの名前に「picker」が入ることがあるため)
+    { name: "picker", testMatch: /picker\.spec\.ts$/, dependencies: ["publish"], use: { browserName: "chromium" } },
   ],
 });

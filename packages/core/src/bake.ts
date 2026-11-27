@@ -12,7 +12,7 @@ export const BOOTSTRAP_LIMITS = {
 } as const;
 
 /** previewSource = 下書きの bootstrap だけ(決定 50)。apiBase = edge の公開 origin(決定 52 (7))。runtimeHash = 先頭の注釈に出す(更新の確認用) */
-export type BakeOptions = { previewSource?: string; apiBase?: string | null; runtimeHash?: string };
+export type BakeOptions = { previewSource?: string; apiBase?: string | null; runtimeHash?: string; editorTrust?: string };
 
 /**
  * bootstrap に焼く boot payload(`self.__WTT_BOOT__` の中身)。`bakeBootstrap` と `staticInputDigest`(static-deploy.ts)が共有する。
@@ -23,8 +23,9 @@ export function bootPayload(
   config: CompiledConfig,
   settings: SiteSettings,
   apiBase?: string | null,
-): { config: CompiledConfig; settings: RuntimeSettings; apiBase?: string } {
-  return { config, settings: toRuntimeSettings(settings), ...(apiBase ? { apiBase } : {}) };
+  editorTrust?: string | null,
+): { config: CompiledConfig; settings: RuntimeSettings; apiBase?: string; editorTrust?: string } {
+  return { config, settings: toRuntimeSettings(settings), ...(apiBase ? { apiBase } : {}), ...(editorTrust ? { editorTrust } : {}) };
 }
 
 /**
@@ -35,7 +36,7 @@ export function bootPayload(
  * 出力形式(options なし)は edge の serveBootstrap が Plan 3 まで生成していた body と同一(bootstrap.test.ts が固定する)
  */
 export function bakeBootstrap(config: CompiledConfig, settings: SiteSettings, runtimeSource: string, opts: BakeOptions = {}): string {
-  const boot = JSON.stringify(bootPayload(config, settings, opts.apiBase));
+  const boot = JSON.stringify(bootPayload(config, settings, opts.apiBase, opts.editorTrust));
   const preview = opts.previewSource === undefined ? "" : `${opts.previewSource}\n`;
   const runtime = opts.runtimeHash ? `, runtime ${opts.runtimeHash}` : "";
   return `/* AB Test and Target Harness bootstrap (site ${config.siteId}, config v${config.version}${runtime}) */\n${preview}self.__WTT_BOOT__=${boot};\n${runtimeSource}`;

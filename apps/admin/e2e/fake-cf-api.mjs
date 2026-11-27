@@ -1,7 +1,12 @@
 // admin の E2E 用の偽の Cloudflare API(決定 52)。wtt-deployer の CF_API_BASE をここに向ける。
 // 受けるのは アップロードの準備 / アップロード / スクリプトの登録 の 3 つだけ。登録された manifest で /s/* を配る(配信専用の Worker の代わり)
 // E2E 専用の切り替え(本物の API には無い経路): POST /__e2e/fail { on: boolean } で、on のあいだアップロードの準備を
-// 503 + Authentication error にする(トークンの問題で配置が止まった状態。static-delivery.spec.ts が使い、終わりに必ず on: false に戻す)
+// 503 + Authentication error にする(トークンの問題で配置が止まった状態。static-delivery.spec.ts が使い、終わりに必ず on: false に戻す)。
+// ビジュアルエディタ段 1(要素を選ぶ)の E2E(picker.spec.ts)の試しのページもここで配る(本物の API には無い経路。配った /s/<siteId>.js を同じ origin から読む):
+// - GET /__e2e/page/<siteId>[/<名前>]: 設置タグ 1 本の試しのページ(<名前> は同じ origin の別のページへ移す確かめに使う)
+// - GET /__e2e/page-coop/<siteId>: Cross-Origin-Opener-Policy: same-origin の付いた同じページ(窓のつながりが切れる)
+// - GET /__e2e/page-csp/<siteId>: nonce + 'strict-dynamic' の CSP の付いた同じページ(タグは nonce 付き)
+// - GET /__e2e/trap?target=<URL>: 罠のページ(http://localhost:8791 で開く。管理画面でもページでもない origin)。target を開き、届いた手紙と送った手紙を自分で記録する
 import http from "node:http";
 
 const PORT = Number(process.env.FAKE_CF_PORT ?? 8791);
@@ -119,6 +124,91 @@ async function handle(req, res) {
     res.writeHead(200, live.headers);
     return res.end(Buffer.from(blobs.get(entry.hash), "base64"));
   }
+  if (req.method === "GET" && p.startsWith("/__e2e/")) {
+    const html = e2ePage(p, url.searchParams);
+    if (html) {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...html.headers });
+      return res.end(html.body);
+    }
+  }
   if (req.method === "GET" && p === "/") return res.end("fake-cf-api");
   send(res, 404, { success: false, errors: [{ code: 404, message: "not found" }] });
+}
+
+// ---- ビジュアルエディタ段 1 の E2E の試しのページ(picker.spec.ts) ----
+
+/** CSP のページの nonce(テスト専用の固定値) */
+const CSP_NONCE = "wttE2Enonce";
+
+/** 試しのページの本文。見出し(選ぶ対象)・2 つ目の見出し(選び直す対象)・同じ origin の別のページへのリンク */
+function testPage(siteId, title, nonce) {
+  const n = nonce ? ` nonce="${nonce}"` : "";
+  // favicon の要求を出さない(窓の中の要求を数える E2E が、ページ・設置タグ・プレビュー・エディタのファイルだけを見るため)
+  return `<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <link rel="icon" href="data:," />
+  <title>${title}</title>
+  <script${n} src="/s/${siteId}.js"></script>
+</head>
+<body>
+  <h1 class="e2e-hero">E2E の見出し</h1>
+  <h2 class="e2e-sub">E2E の小見出し</h2>
+  <p><a id="e2e-next" href="/__e2e/page/${siteId}/next">次のページ</a></p>
+</body>
+</html>`;
+}
+
+/** 罠のページ: target を開き(押した操作で)、hello に hello-ack を "*" で返す。届いた手紙と送った手紙を window.__trap に残す */
+const TRAP = `<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8" /><link rel="icon" href="data:," /><title>E2E trap</title></head>
+<body>
+  <button id="open" type="button">開く</button>
+  <script>
+    (() => {
+      const log = [];
+      window.__trap = log;
+      const target = new URLSearchParams(location.search).get("target");
+      let w = null;
+      let nonce = null;
+      document.getElementById("open").addEventListener("click", () => {
+        w = window.open(target, "wtt-e2e-trap-target");
+      });
+      window.addEventListener("message", (e) => {
+        const d = e.data;
+        if (!d || typeof d !== "object" || d.wtt !== "editor") return;
+        log.push({ got: d.type, origin: e.origin, fromTarget: e.source === w, ports: e.ports.length });
+        if (d.type === "hello" && e.source === w) {
+          nonce = d.nonce;
+          w.postMessage({ wtt: "editor", v: 1, type: "hello-ack", nonce }, "*");
+          log.push({ sent: "hello-ack" });
+        }
+      });
+      // 罠が window に直接 init を送る(ページは port の手紙しか使わないので、帯は変わらないはず)
+      window.__trapSendInit = (siteId) => {
+        if (!w || !nonce) return false;
+        w.postMessage({ wtt: "editor", v: 1, type: "init", nonce, siteId, mode: "pick", runCode: false }, "*");
+        log.push({ sent: "init" });
+        return true;
+      };
+    })();
+  </script>
+</body>
+</html>`;
+
+/** /__e2e/* の試しのページ。知らない形は null(404) */
+function e2ePage(p, params) {
+  if (p === "/__e2e/trap") return params.get("target") ? { body: TRAP, headers: {} } : null;
+  const m = /^\/__e2e\/(page|page-coop|page-csp)\/([a-z0-9_]{1,64})(?:\/([a-z0-9-]{1,32}))?$/.exec(p);
+  if (!m) return null;
+  const [, kind, siteId, sub] = m;
+  if (kind === "page") return { body: testPage(siteId, sub ? `E2E page ${sub}` : "E2E page", null), headers: {} };
+  if (sub) return null;
+  if (kind === "page-coop") return { body: testPage(siteId, "E2E page (COOP)", null), headers: { "cross-origin-opener-policy": "same-origin" } };
+  return {
+    body: testPage(siteId, "E2E page (CSP)", CSP_NONCE),
+    headers: { "content-security-policy": `script-src 'nonce-${CSP_NONCE}' 'strict-dynamic'; style-src 'nonce-${CSP_NONCE}'` },
+  };
 }

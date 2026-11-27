@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { CompiledConfigSchema } from "../src/schema";
 import { SiteSettingsSchema } from "../src/settings";
-import { compile, LIMITS } from "../src/index";
+import { compile, editorTrustOf, LIMITS } from "../src/index";
 
 const ROOT = new URL("../../..", import.meta.url).pathname;
 
@@ -92,7 +92,7 @@ describe("fixture CLI", () => {
     rmSync(bulk, { force: true });
   });
   it("--static-dir は配信専用の Worker と同じパスで焼いたファイルを書く(apiBase と runtime のハッシュ入り。決定 52)", async () => {
-    const { PREVIEW_HASH, RUNTIME_HASH } = await import("../../runtime/generated/source");
+    const { EDITOR_HASH, EDITOR_SOURCE, PREVIEW_HASH, RUNTIME_HASH } = await import("../../runtime/generated/source");
     const out = `${ROOT}/packages/core/test/.tmp-static`;
     rmSync(out, { recursive: true, force: true });
     execFileSync("pnpm", ["fixture", "fixtures/demo.json", `${out}/c.json`, "--static-dir", `${out}/static`, "--api-base", "http://localhost:4173"], { cwd: ROOT, stdio: "pipe" });
@@ -101,6 +101,25 @@ describe("fixture CLI", () => {
     expect(text.startsWith(`/* AB Test and Target Harness bootstrap (site ${cfg.siteId}, config v${cfg.version}, runtime ${RUNTIME_HASH}) */\n`)).toBe(true);
     expect(text).toContain('"apiBase":"http://localhost:4173"');
     expect(existsSync(`${out}/static/s/preview/${PREVIEW_HASH}.js`)).toBe(true);
+    // ビジュアルエディタの別ファイルも同じ配信元に置く(プレビューの別ファイルがここから読む)
+    expect(readFileSync(`${out}/static/s/editor/${EDITOR_HASH}.js`, "utf8")).toBe(EDITOR_SOURCE);
+    // --admin-origin が無ければ editorTrust は焼かない
+    expect(text).not.toContain('"editorTrust"');
+    rmSync(out, { recursive: true, force: true });
+  });
+  it("--admin-origin はその管理画面の origin の editorTrust を配信ファイルに焼く(origin の形でない値は usage の誤り)", async () => {
+    const out = `${ROOT}/packages/core/test/.tmp-static-trust`;
+    rmSync(out, { recursive: true, force: true });
+    const args = ["fixture", "fixtures/demo.json", `${out}/c.json`, "--static-dir", `${out}/static`, "--api-base", "http://localhost:4173"];
+    execFileSync("pnpm", [...args, "--admin-origin", "http://127.0.0.1:4174"], { cwd: ROOT, stdio: "pipe" });
+    const text = readFileSync(`${out}/static/s/site_demo.js`, "utf8");
+    expect(text).toContain(`"editorTrust":"${await editorTrustOf("site_demo", "http://127.0.0.1:4174")}"`);
+    // https でない localhost 以外・パス付き・読めない値は断る(焼き違いを黙って作らない)
+    for (const bad of ["http://admin.example", "https://admin.example/path", "not a url"]) {
+      const r = spawnSync("pnpm", [...args, "--admin-origin", bad], { cwd: ROOT, encoding: "utf8" });
+      expect(r.status, bad).toBe(2);
+      expect(r.stderr).toContain("--admin-origin");
+    }
     rmSync(out, { recursive: true, force: true });
   });
   it("invalid_settings_block_exits_1_with_invalid_input_and_no_output", () => {

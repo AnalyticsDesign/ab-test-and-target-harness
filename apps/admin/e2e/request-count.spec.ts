@@ -1,6 +1,7 @@
 import { test, expect, type Locator, type Page, type Request, type TestInfo } from "@playwright/test";
 import { waitForObservedQuiet, type ObservedRequest } from "./request-count-observation";
 import { ADMIN_URL, CONTROL_URL, WORKSPACE_NAME, controlHeaders, createExperiment, createSite, login, waitForHydration } from "./fixtures";
+import { bar, barButton, changeCard, createPickExperiment, createPublishedPickSite, instrumentEditor, openVariants, pageUrlOf, pressAndWaitWindow, sentTo } from "./editor-fixtures";
 // 版は決め打ちしない(公開の版ではリリースの作業が dev を版の文字列に書き換える)
 import { RELEASE_VERSION } from "../generated/release";
 
@@ -758,6 +759,64 @@ test("experience save: one write and one refresh stay within the control request
   // 二度押し: 1 回目で覆いが出て 2 回目は効かないので、数は 1 回押しと同じ
   const double = await measure("double-click", "E2E save count renamed 2", () => saveButton.dblclick());
   expect.soft(double, "二度押しの数が 1 回押しと同じ").toEqual(single);
+});
+
+/**
+ * ビジュアルエディタ段 1(要素を選ぶ): 「要素を選ぶ」を押して窓を開き、ページで選んで送り、カードの欄に入るまでの間に、
+ * 管理画面が出す要求の上限(ピッカーの操作は control を呼ばない。つなぎはブラウザの中だけ)。
+ * - bffRequests = 窓の中のブラウザから admin の BFF(/api/*)への要求のうち、下の staticStatus を除いた数(0 ちょうど)
+ * - control = 窓の中の admin への要求(SSR・RSC・BFF)が control を呼んだ数のうち、下の staticStatus を除いた数(0 ちょうど)
+ * - staticStatus = 管理画面のタブが見える状態に戻ったとき(窓から戻ったとき)に、今の帯(StaticHealthBanner。E2E の owner はシステム管理者)が
+ *   取り直す GET /api/control/static/status。ピッカーの増分ではない今の動き(IDLE_LIMITS・SAVE_ALLOWED の 1 件と同じもの)なので分けて数え、
+ *   上限は今と同じ(1 回戻るごとに 1 件・control は SAVE_ALLOWED.experimentCreate と同じ 2)
+ */
+export const EDITOR_LIMITS = { bffRequests: 0, control: 0, staticStatus: { count: 1, control: 2 } } as const;
+
+test("editor_does_not_increase_control_requests", async ({ browser }, testInfo) => {
+  test.setTimeout(180_000);
+  const started = Date.now();
+  const site = { id: "site_e2e_rcpick", name: "E2E Request Count Picker" };
+  const exp = { id: "exp_e2e_rcpick", name: "E2E request count picker" };
+  // 窓の中の Shadow DOM を読むため、記録の仕掛けを入れた context で開く(editor-fixtures.ts。製品の挙動は変えない)
+  const context = await browser.newContext({ baseURL: ADMIN_URL });
+  await instrumentEditor(context);
+  const page = await context.newPage();
+  try {
+    await login(page);
+    const siteUrl = await createPublishedPickSite(page, site, "rcpick.e2e-picker.example");
+    const wid = new URL(siteUrl, ADMIN_URL).pathname.split("/")[2]!;
+    await createPickExperiment(page, site.id, exp, pageUrlOf(site.id));
+    // 観測の口が使え、control への要求が子の span として見えること(見えないと下の 0 の表明が素通りする)
+    expect(count(await adminRequests(started), wid).total).toBeGreaterThan(0);
+    await openVariants(page, siteUrl, exp.id);
+    const card = changeCard(page);
+    // 開いた分(HTML・帯の状態の取得など)を数えないよう、落ち着いてから数え始める
+    await waitQuiet(Date.now() - 5_000);
+    const browserReqs = watchBrowserRequests(page);
+    const from = Date.now();
+    const w = await pressAndWaitWindow(page, card);
+    await expect(bar(w).getByText(sentTo())).toBeVisible({ timeout: 15_000 });
+    await w.locator("h1.e2e-hero").click();
+    await barButton(w, "管理画面に送る").click();
+    // 窓から管理画面のタブに戻る(見える状態に戻ったときの帯の取り直しは、下で分けて数える)
+    await page.bringToFront();
+    await expect(card.getByText(/^ページで 1 件に当たりました/)).toBeVisible();
+    const reqs = await adminRequests(from, await waitQuiet(from, () => browserReqs.observedUrls));
+    browserReqs.stop();
+    const isStatus = (u: URL) => u.pathname === "/api/control/static/status";
+    const status = reqs.filter((r) => isStatus(new URL(r.url)));
+    const others = reqs.filter((r) => !isStatus(new URL(r.url)));
+    const bff = browserReqs.seen.filter((r) => r.pathname.startsWith("/api/") && r.pathname !== "/api/control/static/status");
+    const result = { bffRequests: bff.length, control: count(others, wid).total, staticStatus: { count: status.length, control: count(status, wid).total } };
+    await record(testInfo, "editorPick", { ...result, bff, requests: perRequest(reqs, wid), browser: browserReqs.seen, limit: EDITOR_LIMITS });
+    expect.soft(result.bffRequests, "ピッカーの操作の間に BFF への要求が 0 本(帯の取り直しを除く)").toBe(EDITOR_LIMITS.bffRequests);
+    expect.soft(perRequest(others, wid), "ピッカーの操作の間に、帯の取り直しのほかの admin への要求(SSR・RSC・BFF)が無い").toEqual([]);
+    expect.soft(result.control, "ピッカーの操作の間に control の呼び出しが 0 回(帯の取り直しを除く)").toBe(EDITOR_LIMITS.control);
+    expect.soft(result.staticStatus.count, `見える状態に戻ったときの帯の取り直しが ${EDITOR_LIMITS.staticStatus.count} 件以下`).toBeLessThanOrEqual(EDITOR_LIMITS.staticStatus.count);
+    expect.soft(result.staticStatus.control, `帯の取り直しが control を呼んだ数 ≤ ${EDITOR_LIMITS.staticStatus.control}`).toBeLessThanOrEqual(EDITOR_LIMITS.staticStatus.control);
+  } finally {
+    await context.close();
+  }
 });
 
 /** 書き込みの窓 1 つの数(鍵は SAVE_LIMITS の各項目と同じ名前) */

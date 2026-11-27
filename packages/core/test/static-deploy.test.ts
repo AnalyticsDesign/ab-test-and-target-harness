@@ -16,6 +16,20 @@ describe("static-deploy", () => {
   it("パスは設置タグと同じ形(先頭の / を含む)", () => {
     expect(staticPaths.site("site_a")).toBe("/s/site_a.js");
     expect(staticPaths.preview("abc123")).toBe("/s/preview/abc123.js");
+    expect(staticPaths.editor("abc123")).toBe("/s/editor/abc123.js");
+  });
+  it("editorTrust は 32 字の小文字 16 進だけ(依頼・まとめた依頼とも。省略は可)", () => {
+    const ok = { protocol: 1, siteId: "site_a", generation: { epoch: 1, seq: 1 }, config: {}, settings: {}, apiBase: null };
+    const good = "1ad6181611d8dd51803b90989a3ac1f0";
+    expect(StaticDeployRequestSchema.safeParse({ ...ok, editorTrust: good }).success).toBe(true);
+    expect(StaticDeployRequestSchema.safeParse(ok).success).toBe(true);
+    for (const bad of ["xyz", good.toUpperCase(), good.slice(1), good + "0"]) {
+      expect(StaticDeployRequestSchema.safeParse({ ...ok, editorTrust: bad }).success).toBe(false);
+    }
+    const { protocol: _p, ...site } = ok;
+    const batch = (s: object) => StaticBatchDeployRequestSchema.safeParse({ protocol: 1, flush: "soon", sites: [s] }).success;
+    expect(batch({ ...site, editorTrust: good })).toBe(true);
+    expect(batch({ ...site, editorTrust: "xyz" })).toBe(false);
   });
   it("_headers は /s/* の 1 規則で今の edge と同じ 3 つのヘッダ", () => {
     expect(STATIC_HEADERS_FILE).toBe("/s/*\n  Cache-Control: public, max-age=60\n  Content-Type: text/javascript; charset=utf-8\n  X-Content-Type-Options: nosniff\n");
@@ -107,6 +121,15 @@ describe("static-deploy", () => {
       // 配列の順は意味があるので並べ替えない(中身の順が違えば別の値)
       const z = { ...x, prehide: { exp_a: ["#b"], exp_b: ["#a"] } };
       expect(await staticInputDigest({ ...base, config: z })).not.toBe(await staticInputDigest({ ...base, config: x }));
+    });
+    it("editorTrust も対象: 違えば違う値、無い・null・省略は同じ値", async () => {
+      const a = await staticInputDigest(base);
+      const t1 = await staticInputDigest({ ...base, editorTrust: "1ad6181611d8dd51803b90989a3ac1f0" });
+      const t2 = await staticInputDigest({ ...base, editorTrust: "2ad6181611d8dd51803b90989a3ac1f0" });
+      expect(t1).not.toBe(a);
+      expect(t1).not.toBe(t2);
+      expect(await staticInputDigest({ ...base, editorTrust: null })).toBe(a);
+      expect(await staticInputDigest({ ...base, editorTrust: undefined })).toBe(a);
     });
     it("config か apiBase が違えば違う値。apiBase なし(null)は値ありと違う", async () => {
       const a = await staticInputDigest(base);

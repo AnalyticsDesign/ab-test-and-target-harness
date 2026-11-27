@@ -1,7 +1,7 @@
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
-  define: { __WTT_PREVIEW_HASH__: JSON.stringify("test") },
+  define: { __WTT_PREVIEW_HASH__: JSON.stringify("test"), __WTT_EDITOR_HASH__: JSON.stringify("test") },
   test: {
     globals: true,
     environment: "happy-dom",

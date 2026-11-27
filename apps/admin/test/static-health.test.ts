@@ -8,6 +8,9 @@ import {
   rebuildConfirmParagraphs,
   rebuildResultLines,
   runRebuild,
+  createLatestGate,
+  parseStaticHealth,
+  trustRowsOf,
   staticHealthBannerText,
   staticHealthRows,
   staticStaleText,
@@ -30,6 +33,9 @@ const healthy: StaticHealthView = {
   unpublishedWithFiles: 0,
   removingInD1: 0,
   needsAttention: false,
+  editorTrust: { match: 5, stale: 0, missing: 0, pending: 0, removing: 0, computedAt: "2026-11-26T01:00:00.000Z" },
+  editorTrustUnavailable: null,
+  forcePending: false,
 };
 const view = (o: Partial<StaticHealthView>): StaticHealthView => ({ ...healthy, ...o });
 const st = (v: StaticHealthView | null, unreachable = 0): StaticHealthState => ({ view: v, unreachable });
@@ -82,8 +88,10 @@ describe("staticHealthRows", () => {
     "記録が食い違っているサイト",
     "デプロイ専用の Worker の記録に無い公開中のサイト",
     "更新の依頼が届いていないサイト",
+    "管理画面とつなぐための値",
+    "管理画面とつなぐための値を確かめた時刻",
   ];
-  it("8 行をモックの順に並べ、最後に「更新の依頼が届いていないサイト」を足す", () => {
+  it("8 行をモックの順に並べ、管理画面とつなぐための値の 2 行を足す", () => {
     const rows = staticHealthRows(healthy);
     expect(rows.map((r) => r.label)).toEqual(labels);
   });
@@ -281,5 +289,88 @@ describe("static health banner structure", () => {
     expect(layout.match(/<StaticHealthBanner\b/g)).toHaveLength(1);
     expect(layout).toMatch(/instanceAdmin\s*\?\s*<StaticHealthBanner\b/);
     expect(layout.indexOf("<StaticHealthBanner")).toBeGreaterThan(layout.indexOf("<CapabilitiesBanners"));
+  });
+});
+
+describe("管理画面とつなぐための値(editorTrust)", () => {
+  const trust = { match: 3, stale: 1, missing: 2, pending: 4, removing: 0, computedAt: "2026-11-26T01:00:00.000Z" };
+  const raw = (o: Record<string, unknown>) => ({ ...healthy, ...o });
+
+  it("件数と確かめた時刻を出し、古い値・値が無いがあれば作り直しを勧める", () => {
+    const rows = trustRowsOf(view({ editorTrust: trust }), "ok");
+    expect(rows[0]).toMatchObject({ label: "管理画面とつなぐための値", state: { kind: "warn", text: "一致 3・古い値 1・値が無い 2・未配信 4" } });
+    expect(rows[0]!.description).toContain("公開中の全サイトの配信ファイルを作り直す");
+    expect(rows[1]).toMatchObject({ at: "2026-11-26T01:00:00.000Z" });
+  });
+  it("古い値・値が無い・未配信が 0 で配置の残りも無ければ、勧めず ok", () => {
+    const rows = trustRowsOf(view({ editorTrust: { ...trust, stale: 0, missing: 0, pending: 0 } }), "ok");
+    expect(rows[0]).toMatchObject({ state: { kind: "ok" }, description: "—" });
+  });
+  it("未配信が 1 件以上か、全サイトの作り直しの配置が残っている間は ok にしない(warn)", () => {
+    const clean = { ...trust, stale: 0, missing: 0, pending: 0 };
+    expect(trustRowsOf(view({ editorTrust: { ...clean, pending: 1 } }), "ok")[0]!.state.kind).toBe("warn");
+    expect(trustRowsOf(view({ editorTrust: clean, forcePending: true }), "ok")[0]!.state.kind).toBe("warn");
+    expect(trustRowsOf(view({ editorTrust: clean, forcePending: false }), "ok")[0]!.state.kind).toBe("ok");
+  });
+  it("未配信だけで warn のときも、理由の 1 行を出す(「—」にしない)", () => {
+    const clean = { ...trust, stale: 0, missing: 0, pending: 0 };
+    const pendingOnly = trustRowsOf(view({ editorTrust: { ...clean, pending: 2 } }), "ok")[0]!;
+    expect(pendingOnly.description).toBe("未配信のサイトは、配信ファイルを配り終えるのを待っています。");
+    const forceOnly = trustRowsOf(view({ editorTrust: clean, forcePending: true }), "ok")[0]!;
+    expect(forceOnly.description).not.toBe("—");
+    // 作り直しを勧める文と並べるときは、勧める文を先に
+    const both = trustRowsOf(view({ editorTrust: { ...clean, stale: 1, pending: 2 } }), "ok")[0]!;
+    expect(both.description).toBe("古い値・値が無いサイトは、「公開中の全サイトの配信ファイルを作り直す」で直ります。未配信のサイトは、配信ファイルを配り終えるのを待っています。");
+  });
+  it("forcePending は editorTrust があるときだけ、配置が残っている旨を足す", () => {
+    expect(trustRowsOf(view({ forcePending: true }), "ok")[0]!.description).toContain("全サイトの作り直しの配置がまだ残っています");
+    const none = trustRowsOf(view({ editorTrust: null, editorTrustUnavailable: "failed", forcePending: true }), "ok");
+    expect(none).toHaveLength(1);
+    expect(none[0]!.description).not.toContain("配置がまだ残っています");
+  });
+  it("null の理由ごとの文言", () => {
+    const d = (r: "admin_url_unusable" | "deployer_old" | "failed") => {
+      const rows = trustRowsOf(view({ editorTrust: null, editorTrustUnavailable: r }), "ok");
+      expect(rows[0]!.state).toEqual({ kind: "warn", text: "確かめられません" });
+      return rows[0]!.description;
+    };
+    expect(d("admin_url_unusable")).toContain("管理画面のアドレスの設定");
+    expect(d("deployer_old")).toContain("版が古く");
+    // failed は、表を作っている途中(まだ数え終えていない)も含むので、失敗とだけは言わない
+    expect(d("failed")).toBe("まだ確かめられていません。数えている途中か、数えるのに失敗しました。少し時間をおいて、もう一度開いてください。");
+    expect(d("failed").startsWith("数えるのに失敗")).toBe(false);
+  });
+  it("一致を出した後の取り直しの失敗(lastFetch)・view なしでは、前の件数を残さず確かめられません", () => {
+    for (const rows of [trustRowsOf(healthy, "failed"), trustRowsOf(null, "ok")]) {
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.state.text).toBe("確かめられません");
+      expect(rows[0]!.description).not.toContain("一致");
+    }
+  });
+  it("parseStaticHealth: 欄が無い・形の合わない集計は確かめられない(failed)にし、他の欄は読む", () => {
+    for (const bad of [undefined, { match: "3" }, { ...trust, computedAt: "x" }, { ...trust, stale: -1 }, { ...trust, missing: 1.5 }]) {
+      const v = parseStaticHealth(raw({ editorTrust: bad, editorTrustUnavailable: undefined }));
+      expect(v).toMatchObject({ editorTrust: null, editorTrustUnavailable: "failed", publishedSites: 5 });
+    }
+    expect(parseStaticHealth(raw({ editorTrust: null, editorTrustUnavailable: "deployer_old" }))).toMatchObject({ editorTrust: null, editorTrustUnavailable: "deployer_old" });
+    expect(parseStaticHealth(raw({ editorTrust: trust, editorTrustUnavailable: "failed", forcePending: true }))).toMatchObject({ editorTrust: trust, editorTrustUnavailable: null, forcePending: true });
+  });
+  it("parseStaticHealth: forcePending が boolean でない・欠けている応答は、件数があっても確かめられない(failed)にする", () => {
+    for (const bad of [undefined, null, "false", 0, 1]) {
+      const v = parseStaticHealth(raw({ editorTrust: trust, editorTrustUnavailable: null, forcePending: bad }));
+      expect(v).toMatchObject({ editorTrust: null, editorTrustUnavailable: "failed", forcePending: false, publishedSites: 5 });
+      expect(trustRowsOf(v, "ok")[0]!.state.text).toBe("確かめられません");
+    }
+    // 集計が無い理由があれば、その理由のまま
+    expect(parseStaticHealth(raw({ editorTrust: null, editorTrustUnavailable: "deployer_old", forcePending: undefined }))).toMatchObject({ editorTrust: null, editorTrustUnavailable: "deployer_old" });
+    expect(parseStaticHealth(raw({ editorTrust: trust, forcePending: false }))).toMatchObject({ editorTrust: trust, forcePending: false });
+  });
+  it("createLatestGate: 最新でない要求は isLatest が偽になる(順は連番だけで決める)", () => {
+    const gate = createLatestGate();
+    const a = gate.begin();
+    const b = gate.begin();
+    expect([a(), b()]).toEqual([false, true]);
+    const c = gate.begin();
+    expect([b(), c()]).toEqual([false, true]);
   });
 });

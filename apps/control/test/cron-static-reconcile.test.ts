@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers";
 import { sql } from "kysely";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SITE_REMOVED_SEQ, type StaticGeneration } from "@wtt/core";
+import { editorTrustOf, SITE_REMOVED_SEQ, type StaticGeneration } from "@wtt/core";
 import { CRON_JOBS } from "../src/cron/jobs";
 import { countingD1, CronFrozen, runCron, type CronContext, type CronJob } from "../src/cron/runner";
 import { STATIC_RECONCILE_QUERIES, staticReconcileJob } from "../src/cron/static-reconcile";
@@ -107,6 +107,20 @@ const withBudget = (n: number): CronJob => ({ ...staticReconcileJob, run: (ctx) 
 const withAssert = (assertNotFrozen: () => Promise<void>): CronJob => ({ ...staticReconcileJob, run: (ctx) => staticReconcileJob.run({ ...ctx, assertNotFrozen }) });
 
 describe("static-reconcile (7o K13)", () => {
+  it("Cron は instanceStatus に adminOrigin を渡さない(editorTrust の件数を数えさせない)。依頼し直しには editorTrust を入れる", async () => {
+    const o = await setupOwner();
+    const [a] = (await publishedSites(o, 1)) as [string];
+    const fake = fakeDeployer();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const admin = "https://admin-a.example.com";
+    expect(await reconcile(withDeployer(fake, { AB_ADMIN_URL: admin }))).toEqual(RAN);
+    expect(fake.statusCalls).toEqual([undefined]); // 引数なしで呼ぶ
+    expect(fake.batches).toHaveLength(1);
+    const el = fake.batches[0]!.sites[0]!;
+    expect(el.siteId).toBe(a);
+    expect("editorTrust" in el && el.editorTrust).toBe(await editorTrustOf(a, admin));
+  });
+
   it("cron_rerequests_unknown_published_sites_only", async () => {
     const o = await setupOwner();
     const [a, b, c, d, e, h] = (await publishedSites(o, 6)) as [string, string, string, string, string, string];
