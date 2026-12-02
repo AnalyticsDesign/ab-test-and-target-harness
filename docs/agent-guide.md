@@ -389,7 +389,7 @@ curl -sS "$AB_CONTROL_URL/sites/$SID/experiments/exp_hero_q1/analytics-recipe" -
 - **同じ `event_timestamp` の露出**は GA4 export の batch 内順序列(`batch_page_id` / `batch_ordering_id` / `batch_event_index`)で並べて初回を決めます。**順序列も等しい場合は不定**です
 - BigQuery SQL の `_TABLE_SUFFIX` は、エクスペリエンスの実施期間の UTC 日付の**前後 1 日を含む**範囲です。GA4 export の日次テーブルの日付はプロパティのタイムゾーンで付くため(UTC と最大 1 日ずれる)、走査範囲を広げたうえで**採否は `event_timestamp`(UTC マイクロ秒)の条件**で決めています。広げた分の期間外イベントは数えません
 - `notes` に上の帰属の規則が入ります。結果を報告するときはこの注記も併せて伝えてください
-- `{{GA4_PROPERTY_ID}}` / `{{BQ_DATASET}}` は、サイトに外部の ID が未設定のときのプレースホルダです。`PATCH /sites/:sid` で管理者が設定します(管理画面に入力欄はありません)
+- `{{GA4_PROPERTY_ID}}` / `{{BQ_DATASET}}` は、サイトに外部の ID が未設定のときのプレースホルダです。`PATCH /sites/:sid` か、管理画面のサイト設定の「外部 ID」で設定します(どちらも管理者以上)
 - `runReport` が **400 `Field customEvent:… is not a valid dimension`** を返すときは、GA4 プロパティに `ab_experiment_id` / `ab_variant_id` / `ab_goal_id`(名札を変えていればその名前)が**イベントスコープのカスタムディメンション**として登録されていません。これはサイトの設置側(人間)の GA4 設定作業です。`docs/site-install.md` の「4. GA4 と GTM をつなぐ」を運用者に伝えてください。登録前のイベントは遡ってディメンションにならないので、行が 0 でも契約の失敗ではありません
 
 **パターン別の CVR は GA4 だけでは出せません**。conversion イベントにはエクスペリエンス / パターンが付かない設計のため、パターン × 目標の CVR は BigQuery(GA4 export)で出します。
@@ -418,7 +418,7 @@ curl -sS -X POST "$AB_CONTROL_URL/sites/$SID/evaluate" -H "Authorization: Bearer
   - `userAgent`: 端末・ブラウザ・OS をここから判定します(`device` / `browser` / `os` を直接指定するとそちらが優先)
   - `viewportWidth`: 画面の幅(px)
   - `now`: 判定時刻(epoch ミリ秒。省略するとサーバーの現在時刻。曜日・時間帯はサイトのタイムゾーンで判定します)
-  - `firstVisitAt`: 初回の訪問時刻(epoch ミリ秒)。ID の発行時刻は 1 時間単位に切り捨てて持つので、実際の初回の訪問より最大 1 時間早い値になります。`null` は発行時刻が不明な古い訪問者を表し、「N 以上経過」の条件に当てはまります。省略とは区別されます(省略は `input_missing`)
+  - `firstVisitAt`: 初回の訪問時刻(epoch ミリ秒)。v0.11 以降の版で発行した ID は、発行時刻を 1 時間単位に切り捨てて持つので、実際の初回の訪問より最大 1 時間早い値になります(それより前の版で発行した ID は、切り捨てていない発行時刻をそのまま持ちます)。`null` は発行時刻が不明な古い訪問者を表し、「N 以上経過」の条件に当てはまります。省略とは区別されます(省略は `input_missing`)
   - `history` の各項目の `lastAt`(epoch 秒): 「最後の閲覧 / 達成が N 日以内」といった期間つきの履歴条件に使います。省略した項目では期間つきの条件は `input_missing` です
 - `visitorId` は**省略できます**。省略すると ID に依存しない段まで(`weights` と `reason`)を返し、`traffic_excluded` / `variantId` には進みません
 - 履歴条件(`visited` / `converted`)は Visitor Profile(Durable Object)を**見ません**。`history` で与えてください:
